@@ -34,12 +34,15 @@ from music_assistant.constants import (
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
     DB_TABLE_GENRES,
     DB_TABLE_LEGACY_PLAYLOG,
+    DB_TABLE_LIBRARY_RETENTION,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PLAYLISTS,
     DB_TABLE_PODCASTS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_RADIOS,
+    DB_TABLE_RELINK_OPERATIONS,
+    DB_TABLE_RELINK_REJECTIONS,
     DB_TABLE_SETTINGS,
     DB_TABLE_TRACK_ARTISTS,
     DB_TABLE_TRACKS,
@@ -152,10 +155,27 @@ class MusicDatabaseSetupMixin:
                 f"AND media_type = '{ctrl.media_type}'"
             )
             await self.database.delete_where_query(DB_TABLE_PROVIDER_MAPPINGS, query)
-            # Orphaned db items
+            # Orphaned db items (never delete retained items or artists/tracks still
+            # referenced by a retained album)
+            retained_guard = (
+                f"AND item_id not in (SELECT item_id FROM {DB_TABLE_LIBRARY_RETENTION} "
+                f"WHERE media_type = '{ctrl.media_type}')"
+            )
+            if ctrl.media_type.value == "artist":
+                retained_guard += (
+                    f" AND item_id not in (SELECT aa.artist_id FROM {DB_TABLE_ALBUM_ARTISTS} aa "
+                    f"JOIN {DB_TABLE_LIBRARY_RETENTION} lr "
+                    "ON lr.media_type = 'album' AND lr.item_id = aa.album_id)"
+                )
+            elif ctrl.media_type.value == "track":
+                retained_guard += (
+                    f" AND item_id not in (SELECT at.track_id FROM {DB_TABLE_ALBUM_TRACKS} at "
+                    f"JOIN {DB_TABLE_LIBRARY_RETENTION} lr "
+                    "ON lr.media_type = 'album' AND lr.item_id = at.album_id)"
+                )
             query = (
                 f"item_id not in (SELECT item_id from {DB_TABLE_PROVIDER_MAPPINGS} "
-                f"WHERE media_type = '{ctrl.media_type}')"
+                f"WHERE media_type = '{ctrl.media_type}') {retained_guard}"
             )
             await self.database.delete_where_query(ctrl.db_table, query)
             # External id lookup rows where the db item is removed
@@ -611,6 +631,39 @@ class MusicDatabaseSetupMixin:
             FOREIGN KEY([audiobook_id]) REFERENCES [audiobooks]([item_id]),
             FOREIGN KEY([artist_id]) REFERENCES [artists]([item_id]),
             UNIQUE(audiobook_id, artist_id)
+            );"""
+        )
+        await self.database.execute(
+            f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_LIBRARY_RETENTION}(
+            [media_type] TEXT NOT NULL,
+            [item_id] INTEGER NOT NULL,
+            [source] TEXT NOT NULL DEFAULT 'library',
+            [timestamp_added] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+            PRIMARY KEY(media_type, item_id)
+            );"""
+        )
+        await self.database.execute(
+            f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_RELINK_OPERATIONS}(
+            [id] INTEGER PRIMARY KEY AUTOINCREMENT,
+            [media_type] TEXT NOT NULL,
+            [item_id] INTEGER NOT NULL,
+            [provider_domain] TEXT NOT NULL,
+            [provider_instance] TEXT NOT NULL,
+            [provider_item_id] TEXT NOT NULL,
+            [added_mappings] json NOT NULL,
+            [evidence] TEXT NOT NULL DEFAULT 'match',
+            [undone] INTEGER NOT NULL DEFAULT 0,
+            [timestamp_created] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int))
+            );"""
+        )
+        await self.database.execute(
+            f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_RELINK_REJECTIONS}(
+            [media_type] TEXT NOT NULL,
+            [item_id] INTEGER NOT NULL,
+            [provider_instance] TEXT NOT NULL,
+            [provider_item_id] TEXT NOT NULL,
+            [timestamp_created] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+            PRIMARY KEY(media_type, item_id, provider_instance, provider_item_id)
             );"""
         )
 

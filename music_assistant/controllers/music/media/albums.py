@@ -15,6 +15,7 @@ import aiohttp
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import (
     AlbumType,
+    EventType,
     ExternalID,
     ListingType,
     MediaType,
@@ -41,7 +42,13 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
-from music_assistant.constants import DB_TABLE_ALBUM_ARTISTS, DB_TABLE_ALBUM_TRACKS, DB_TABLE_ALBUMS
+from music_assistant.constants import (
+    DB_TABLE_ALBUM_ARTISTS,
+    DB_TABLE_ALBUM_TRACKS,
+    DB_TABLE_ALBUMS,
+    DB_TABLE_RELINK_OPERATIONS,
+    DB_TABLE_RELINK_REJECTIONS,
+)
 from music_assistant.controllers.music.constants import (
     CACHE_CATEGORY_MISSING_ALBUM_COPIES,
     MATCH_SEARCH_LIMIT,
@@ -55,7 +62,11 @@ from music_assistant.controllers.music.helpers import (
     search_name_match_clause,
 )
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
-from music_assistant.controllers.music.listing_cache import Listing, cached_listing
+from music_assistant.controllers.music.listing_cache import (
+    Listing,
+    cached_listing,
+    invalidate_listings,
+)
 from music_assistant.helpers.compare import (
     ALBUM_RETAIL_SUFFIX_KEYS,
     AlbumMatchEvidence,
@@ -73,7 +84,7 @@ from music_assistant.helpers.external_ids import (
     is_valid_isrc,
     normalize_external_id,
 )
-from music_assistant.helpers.json import serialize_to_json
+from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.logging import log_once
 from music_assistant.helpers.uri import parse_uri, share_url_provider
 from music_assistant.models.music_provider import (
@@ -163,6 +174,31 @@ class AlbumsController(MediaControllerBase[Album]):
         )
         self.mass.register_api_command(
             f"music/{api_base}/album_versions", self.versions, required_scope=Scope.LIBRARY_READ
+        )
+        self.mass.register_api_command(
+            f"music/{api_base}/match_candidates",
+            self.match_candidates,
+            required_scope=Scope.LIBRARY_READ,
+        )
+        self.mass.register_api_command(
+            f"music/{api_base}/confirm_match",
+            self.confirm_match,
+            required_scope=Scope.LIBRARY_WRITE,
+        )
+        self.mass.register_api_command(
+            f"music/{api_base}/undo_match",
+            self.undo_match,
+            required_scope=Scope.LIBRARY_WRITE,
+        )
+        self.mass.register_api_command(
+            f"music/{api_base}/relink_history",
+            self.relink_history,
+            required_scope=Scope.LIBRARY_READ,
+        )
+        self.mass.register_api_command(
+            f"music/{api_base}/reject_match_candidate",
+            self.reject_match_candidate,
+            required_scope=Scope.LIBRARY_WRITE,
         )
 
     @property
@@ -324,6 +360,7 @@ class AlbumsController(MediaControllerBase[Album]):
             extra_join_parts=extra_join_parts,
             played_only=played_only,
             in_library_only=True,
+            include_retained=provider is None,
             summary=summary,
             reachable_via=reachable_via,
             random_seed=random_seed,
@@ -852,6 +889,7 @@ class AlbumsController(MediaControllerBase[Album]):
 
         # resolve the base tracklist at most once for the whole match operation
         base_tracks_memo = _BaseTracksMemo()
+        rejected = await self._get_rejected_candidates(db_album.item_id)
         # try to find match on all providers
         cur_provider_domains = {
             x.provider_domain for x in db_album.provider_mappings if x.available
@@ -872,10 +910,246 @@ class AlbumsController(MediaControllerBase[Album]):
             if not provider.is_streaming_provider:
                 # matching on unique providers is pointless as they push (all) their content to MA
                 continue
-            if match := await self._match_provider(db_album, provider, True, base_tracks_memo):
-                # 100% match, we update the db with the additional provider mapping(s)
-                await self.add_provider_mappings(db_album.item_id, match)
+            if match := await self._match_provider(
+                db_album, provider, True, base_tracks_memo, rejected=rejected
+            ):
+                # 100% match, record relink operation and add mappings without overwriting identity
+                if db_album.item_id.isdigit():
+                    await self._record_relink_mappings(
+                        int(db_album.item_id),
+                        provider.domain,
+                        provider.instance_id,
+                        match[0].item_id,
+                        match,
+                        evidence="match",
+                    )
+                else:
+                    await self.add_provider_mappings(db_album.item_id, match)
                 cur_provider_domains.add(provider.domain)
+
+    async def match_candidates(
+        self, db_id: str | int, include_rejected: bool = False
+    ) -> list[dict[str, Any]]:
+        """
+        Discover and validate candidate matches on other streaming providers for a library album.
+
+        Returns confirmed matches first, followed by plausible candidates that require user
+        confirmation. Unrelated artists and previously rejected candidates are excluded.
+
+        :param db_id: The library album id.
+        :param include_rejected: When True, include candidates previously rejected by the user.
+        """
+        album_id = int(db_id)
+        db_album = await self.get_library_item(album_id)
+        rejected = set() if include_rejected else await self._get_rejected_candidates(album_id)
+        existing_keys = {
+            (pm.provider_instance, pm.item_id) for pm in db_album.provider_mappings if pm.available
+        }
+        base_tracks_memo = _BaseTracksMemo()
+        seen: set[tuple[str, str]] = set()
+        candidates: list[dict[str, Any]] = []
+
+        for provider in self.mass.music.providers:
+            if not provider.available:
+                continue
+            if ProviderFeature.SEARCH not in provider.supported_features:
+                continue
+            if MediaType.ALBUM not in provider.supported_media_types:
+                continue
+            if not provider.is_streaming_provider:
+                continue
+            discovered = await self._discover_provider_candidates(
+                db_album, provider, base_tracks_memo, rejected=rejected
+            )
+            for prov_album, evidence in discovered:
+                key = (provider.instance_id, prov_album.item_id)
+                if key in seen or key in existing_keys:
+                    continue
+                seen.add(key)
+                candidates.append(
+                    {
+                        "provider_instance": provider.instance_id,
+                        "provider_domain": provider.domain,
+                        "provider_name": provider.name,
+                        "item_id": prov_album.item_id,
+                        "name": prov_album.name,
+                        "version": prov_album.version,
+                        "year": prov_album.year,
+                        "artists": [a.name for a in prov_album.artists],
+                        "image": prov_album.image.path if prov_album.image else None,
+                        "evidence": (
+                            "match"
+                            if evidence == AlbumMatchEvidence.MATCH
+                            else "needs_confirmation"
+                        ),
+                        "provider_mappings": [pm.to_dict() for pm in prov_album.provider_mappings],
+                    }
+                )
+
+        candidates.sort(key=lambda c: 0 if c["evidence"] == "match" else 1)
+        return candidates
+
+    async def confirm_match(
+        self, db_id: str | int, provider_instance: str, provider_item_id: str
+    ) -> Album:
+        """
+        Confirm and link a proposed provider album to a library album without overwriting identity.
+
+        :param db_id: The library album id.
+        :param provider_instance: The provider instance id of the chosen candidate.
+        :param provider_item_id: The provider item id of the chosen candidate.
+        """
+        album_id = int(db_id)
+        await self.get_library_item(album_id)
+        prov_album = await self.get_provider_item(
+            provider_item_id,
+            provider_instance,
+            allow_fallback=False,
+            strict_provider_instance=True,
+        )
+        # explicit confirmation clears any previous rejection of this candidate
+        await self.mass.music.database.delete(
+            DB_TABLE_RELINK_REJECTIONS,
+            {
+                "media_type": MediaType.ALBUM.value,
+                "item_id": album_id,
+                "provider_instance": provider_instance,
+                "provider_item_id": provider_item_id,
+            },
+        )
+        updated = await self._commit_relink_match(album_id, prov_album, evidence="user_confirmed")
+        await invalidate_listings(self.mass, updated)
+        return updated
+
+    async def relink_album(self, db_id: str | int) -> Album:
+        """
+        Safely relink an unavailable library album to a strictly validated provider match.
+
+        Never overwrites canonical album identity and skips previously rejected candidates.
+
+        :param db_id: The library album id.
+        :raises MediaNotFoundError: When no strictly validated candidate is found.
+        """
+        album_id = int(db_id)
+        db_album = await self.get_library_item(album_id)
+        candidates = await self.match_candidates(album_id, include_rejected=False)
+        best = next((c for c in candidates if c["evidence"] == "match"), None)
+        if best is None:
+            raise MediaNotFoundError(f"Could not find a validated match for {db_album.name}")
+        prov_album = await self.get_provider_item(
+            best["item_id"],
+            best["provider_instance"],
+            allow_fallback=False,
+            strict_provider_instance=True,
+        )
+        updated = await self._commit_relink_match(album_id, prov_album, evidence="match")
+        await invalidate_listings(self.mass, updated)
+        return updated
+
+    async def undo_match(
+        self,
+        db_id: str | int,
+        operation_id: int | None = None,
+        reject_candidate: bool = True,
+    ) -> Album:
+        """
+        Withdraw a relink match, preserving the library album and optionally rejecting the candidate.
+
+        :param db_id: The library album id.
+        :param operation_id: Specific relink operation id to undo, or None for the latest active one.
+        :param reject_candidate: When True, remember the withdrawn candidate so future matching
+            attempts skip it.
+        """
+        album_id = int(db_id)
+        await self.get_library_item(album_id)
+        # ensure the album stays retained even if undoing removes its last mapping
+        await self.retain_item(album_id, source="undo_match")
+        if operation_id is not None:
+            op_row = await self.mass.music.database.get_row(
+                DB_TABLE_RELINK_OPERATIONS,
+                {"id": operation_id, "media_type": MediaType.ALBUM.value, "item_id": album_id},
+            )
+        else:
+            rows = await self.mass.music.database.get_rows_from_query(
+                f"SELECT * FROM {DB_TABLE_RELINK_OPERATIONS} "
+                "WHERE media_type = :media_type AND item_id = :item_id AND undone = 0 "
+                "ORDER BY id DESC",
+                {"media_type": MediaType.ALBUM.value, "item_id": album_id},
+                limit=1,
+            )
+            op_row = rows[0] if rows else None
+        if op_row is None or op_row["undone"]:
+            raise MediaNotFoundError(f"No active relink operation found for album {album_id}")
+
+        added_mappings = json_loads(op_row["added_mappings"])
+        for mapping in added_mappings:
+            await self.remove_provider_mapping(
+                album_id, mapping["provider_instance"], mapping["item_id"]
+            )
+        await self.mass.music.database.update(
+            DB_TABLE_RELINK_OPERATIONS,
+            {"id": op_row["id"]},
+            {"undone": 1},
+        )
+        if reject_candidate:
+            await self.reject_match_candidate(
+                album_id, op_row["provider_instance"], op_row["provider_item_id"]
+            )
+        await self.mass.music.database.commit()
+        updated = await self.get_library_item(album_id)
+        await invalidate_listings(self.mass, updated)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
+        return updated
+
+    async def reject_match_candidate(
+        self, db_id: str | int, provider_instance: str, provider_item_id: str
+    ) -> None:
+        """
+        Record a candidate as rejected so future matching attempts skip it.
+
+        :param db_id: The library album id.
+        :param provider_instance: The rejected provider instance id.
+        :param provider_item_id: The rejected provider item id.
+        """
+        await self.mass.music.database.execute(
+            f"INSERT OR IGNORE INTO {DB_TABLE_RELINK_REJECTIONS} "
+            "(media_type, item_id, provider_instance, provider_item_id) "
+            "VALUES (:media_type, :item_id, :provider_instance, :provider_item_id)",
+            {
+                "media_type": MediaType.ALBUM.value,
+                "item_id": int(db_id),
+                "provider_instance": provider_instance,
+                "provider_item_id": provider_item_id,
+            },
+        )
+        await self.mass.music.database.commit()
+
+    async def relink_history(self, db_id: str | int) -> list[dict[str, Any]]:
+        """
+        Return the relink operation history for a library album, newest first.
+
+        :param db_id: The library album id.
+        """
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT * FROM {DB_TABLE_RELINK_OPERATIONS} "
+            "WHERE media_type = :media_type AND item_id = :item_id "
+            "ORDER BY id DESC",
+            {"media_type": MediaType.ALBUM.value, "item_id": int(db_id)},
+            limit=100,
+        )
+        return [
+            {
+                "id": row["id"],
+                "provider_domain": row["provider_domain"],
+                "provider_instance": row["provider_instance"],
+                "provider_item_id": row["provider_item_id"],
+                "added_mappings": json_loads(row["added_mappings"]),
+                "evidence": row["evidence"],
+                "undone": bool(row["undone"]),
+                "timestamp_created": row["timestamp_created"],
+            }
+            for row in rows
+        ]
 
     async def link_playable_copy(
         self, album: Album, allowed: Sequence[str] | None, preferred: Sequence[str]
@@ -1510,13 +1784,16 @@ class AlbumsController(MediaControllerBase[Album]):
         provider: MusicProvider,
         strict: bool,
         base_tracks_memo: _BaseTracksMemo,
+        *,
+        rejected: set[tuple[str, str]] | None = None,
     ) -> list[ProviderMapping]:
         """Match one provider by barcode, then by search, and return the confirmed mappings."""
         self.logger.debug("Trying to match album %s on provider %s", db_album.name, provider.name)
+        rejected_keys = rejected or set()
         matches: list[ProviderMapping] = []
         if ProviderFeature.ALBUM_BY_EXTERNAL_ID in provider.supported_features:
             matches = await self._match_provider_by_barcode(
-                db_album, provider, strict, base_tracks_memo
+                db_album, provider, strict, base_tracks_memo, rejected=rejected_keys
             )
         # a barcode hit makes the search unnecessary
         search_results: list[Album] = []
@@ -1532,6 +1809,8 @@ class AlbumsController(MediaControllerBase[Album]):
         for search_result_item in search_results:
             if not search_result_item.available:
                 continue
+            if (provider.instance_id, search_result_item.item_id) in rejected_keys:
+                continue
             # a sparse search result only rules out a confident non-match; a MATCH or an
             # ambiguous (INSUFFICIENT) candidate is confirmed against the full album below
             if (
@@ -1545,6 +1824,10 @@ class AlbumsController(MediaControllerBase[Album]):
                 search_result_item.provider,
                 fallback=search_result_item,
             )
+            if (provider.instance_id, prov_album.item_id) in rejected_keys:
+                continue
+            if self._is_candidate_contradicted(db_album, prov_album):
+                continue
             evidence = await self._resolve_album_evidence(
                 db_album, prov_album, provider, strict, base_tracks_memo
             )
@@ -1564,8 +1847,11 @@ class AlbumsController(MediaControllerBase[Album]):
         provider: MusicProvider,
         strict: bool,
         base_tracks_memo: _BaseTracksMemo,
+        *,
+        rejected: set[tuple[str, str]] | None = None,
     ) -> list[ProviderMapping]:
         """Return the mappings of the provider album one of the base album's barcodes resolves to."""
+        rejected_keys = rejected or set()
         # the order only makes the choice of looked-up barcodes deterministic
         for barcode in sorted(_canonical_album_barcodes(db_album))[:MAX_EXTERNAL_ID_MATCH_LOOKUPS]:
             try:
@@ -1582,6 +1868,10 @@ class AlbumsController(MediaControllerBase[Album]):
                 )
                 continue
             if not prov_album.available:
+                continue
+            if (provider.instance_id, prov_album.item_id) in rejected_keys:
+                continue
+            if self._is_candidate_contradicted(db_album, prov_album):
                 continue
             # the queried barcode is the query, not evidence: it is left out of the scored
             # copy so name, artist, year and the tracklist decide, while a second,
@@ -1600,6 +1890,169 @@ class AlbumsController(MediaControllerBase[Album]):
             if evidence == AlbumMatchEvidence.MATCH:
                 return list(prov_album.provider_mappings)
         return []
+
+    async def _discover_provider_candidates(
+        self,
+        db_album: Album,
+        provider: MusicProvider,
+        base_tracks_memo: _BaseTracksMemo,
+        *,
+        rejected: set[tuple[str, str]],
+    ) -> list[tuple[Album, AlbumMatchEvidence]]:
+        """Discover validated or plausible album candidates on a single provider."""
+        results: list[tuple[Album, AlbumMatchEvidence]] = []
+        seen_ids: set[str] = set()
+
+        if ProviderFeature.ALBUM_BY_EXTERNAL_ID in provider.supported_features:
+            for barcode in sorted(_canonical_album_barcodes(db_album))[
+                :MAX_EXTERNAL_ID_MATCH_LOOKUPS
+            ]:
+                try:
+                    prov_album = await provider.get_album_by_external_id(
+                        barcode, ExternalID.BARCODE
+                    )
+                    if prov_album is None:
+                        continue
+                    prov_album = await self.get_provider_item(
+                        prov_album.item_id, prov_album.provider, fallback=prov_album
+                    )
+                except EXTERNAL_ID_LOOKUP_ERRORS:
+                    continue
+                if not prov_album.available or prov_album.item_id in seen_ids:
+                    continue
+                if (provider.instance_id, prov_album.item_id) in rejected:
+                    continue
+                if self._is_candidate_contradicted(db_album, prov_album):
+                    continue
+                candidate = replace(
+                    prov_album,
+                    external_ids={
+                        (kind, value)
+                        for kind, value in prov_album.external_ids
+                        if not (kind == ExternalID.BARCODE and barcode_to_upc(value) == barcode)
+                    },
+                )
+                evidence = await self._resolve_album_evidence(
+                    db_album, candidate, provider, True, base_tracks_memo
+                )
+                if evidence != AlbumMatchEvidence.NO_MATCH:
+                    seen_ids.add(prov_album.item_id)
+                    results.append((prov_album, evidence))
+
+        search_str = (
+            f"{db_album.artists[0].name} - {db_album.name}" if db_album.artists else db_album.name
+        )
+        search_results = await self.search(
+            search_str, provider.instance_id, limit=MATCH_SEARCH_LIMIT
+        )
+        for search_result_item in search_results:
+            if not search_result_item.available or search_result_item.item_id in seen_ids:
+                continue
+            if (provider.instance_id, search_result_item.item_id) in rejected:
+                continue
+            if (
+                compare_album_evidence(db_album, search_result_item, strict=True)
+                == AlbumMatchEvidence.NO_MATCH
+            ):
+                continue
+            prov_album = await self.get_provider_item(
+                search_result_item.item_id,
+                search_result_item.provider,
+                fallback=search_result_item,
+            )
+            if prov_album.item_id in seen_ids:
+                continue
+            if (provider.instance_id, prov_album.item_id) in rejected:
+                continue
+            if self._is_candidate_contradicted(db_album, prov_album):
+                continue
+            evidence = await self._resolve_album_evidence(
+                db_album, prov_album, provider, True, base_tracks_memo
+            )
+            if evidence != AlbumMatchEvidence.NO_MATCH:
+                seen_ids.add(prov_album.item_id)
+                results.append((prov_album, evidence))
+        return results
+
+    @staticmethod
+    def _is_candidate_contradicted(db_album: Album, candidate: Album) -> bool:
+        """Return True when reliable artist metadata directly contradicts the candidate."""
+        return bool(
+            db_album.artists
+            and candidate.artists
+            and not compare_artists(db_album.artists, candidate.artists, any_match=True)
+        )
+
+    async def _get_rejected_candidates(self, db_id: str | int) -> set[tuple[str, str]]:
+        """Return (provider_instance, provider_item_id) pairs previously rejected for this album."""
+        try:
+            album_id = int(db_id)
+        except ValueError:
+            return set()
+        if not hasattr(self.mass.music, "database") or self.mass.music.database is None:
+            return set()
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT provider_instance, provider_item_id FROM {DB_TABLE_RELINK_REJECTIONS} "
+            "WHERE media_type = :media_type AND item_id = :item_id",
+            {"media_type": MediaType.ALBUM.value, "item_id": album_id},
+            limit=1000,
+        )
+        return {(row["provider_instance"], row["provider_item_id"]) for row in rows}
+
+    async def _commit_relink_match(self, db_id: int, prov_album: Album, evidence: str) -> Album:
+        """Record a relink operation and attach the provider album's mappings without overwrite."""
+        mappings = [
+            replace(pm, in_library=True) for pm in prov_album.provider_mappings if pm.available
+        ]
+        if not mappings:
+            raise MediaNotFoundError(f"Provider album {prov_album.name} has no available mappings")
+        primary = mappings[0]
+        await self._record_relink_mappings(
+            db_id,
+            primary.provider_domain,
+            primary.provider_instance,
+            prov_album.item_id,
+            mappings,
+            evidence=evidence,
+        )
+        updated = await self.get_library_item(db_id)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
+        return updated
+
+    async def _record_relink_mappings(
+        self,
+        db_id: int,
+        provider_domain: str,
+        provider_instance: str,
+        provider_item_id: str,
+        mappings: list[ProviderMapping],
+        *,
+        evidence: str,
+    ) -> None:
+        """Persist a relink operation row and add the mappings to the library album."""
+        await self.retain_item(db_id, source="relinked")
+        added_payload = [
+            {
+                "provider_domain": pm.provider_domain,
+                "provider_instance": pm.provider_instance,
+                "item_id": pm.item_id,
+            }
+            for pm in mappings
+        ]
+        await self.mass.music.database.insert(
+            DB_TABLE_RELINK_OPERATIONS,
+            {
+                "media_type": MediaType.ALBUM.value,
+                "item_id": db_id,
+                "provider_domain": provider_domain,
+                "provider_instance": provider_instance,
+                "provider_item_id": provider_item_id,
+                "added_mappings": serialize_to_json(added_payload),
+                "evidence": evidence,
+                "undone": 0,
+            },
+        )
+        await self.add_provider_mappings(db_id, mappings)
 
     async def _resolve_external_id(
         self, external_id: str, external_id_type: ExternalID

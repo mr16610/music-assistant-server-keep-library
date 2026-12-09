@@ -332,6 +332,9 @@ DB_TABLE_GENRES: Final[str] = "genres"
 DB_TABLE_GENRE_MEDIA_ITEM_MAPPING: Final[str] = "genre_media_item_mapping"
 DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION: Final[str] = "genre_media_item_exclusion"
 DB_TABLE_FAVORITES: Final[str] = "favorites"
+DB_TABLE_LIBRARY_RETENTION: Final[str] = "library_retention"
+DB_TABLE_RELINK_OPERATIONS: Final[str] = "relink_operations"
+DB_TABLE_RELINK_REJECTIONS: Final[str] = "relink_rejections"
 
 # all media item tables, each of which has a search_name column
 # backed by a {table}_fts FTS5 index table

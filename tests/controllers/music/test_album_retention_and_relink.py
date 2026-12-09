@@ -1,0 +1,426 @@
+"""Tests for provider-independent album retention, safe relinking, confirmation, and undo."""
+
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+
+import pytest
+from music_assistant_models.enums import (
+    ExternalID,
+    ImageType,
+    MediaType,
+    ProviderFeature,
+    ProviderType,
+)
+from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    MediaItemImage,
+    ProviderMapping,
+    Track,
+    UniqueList,
+)
+
+from music_assistant.constants import DB_TABLE_LIBRARY_RETENTION
+from music_assistant.controllers.music.migrations import _migrate_library_retention
+from music_assistant.mass import MusicAssistant
+from music_assistant.models.music_provider import MusicProvider
+
+TIDAL_INSTANCE = "tidal--AbCd1234"
+SPOTIFY_INSTANCE = "spotify--EfGh5678"
+APPLE_INSTANCE = "apple_music--IjKl9012"
+FS_INSTANCE = "filesystem_local--MnOp3456"
+
+
+@pytest.fixture(name="mass")
+def mass_fixture(music_mass_with_audio_analysis: MusicAssistant) -> MusicAssistant:
+    """Run on a library-only instance with a real audio analysis database."""
+    return music_mass_with_audio_analysis
+
+
+def _make_album(
+    item_id: str,
+    provider_instance: str,
+    provider_domain: str,
+    name: str,
+    artist_name: str,
+    *,
+    in_library: bool = True,
+    year: int | None = 1990,
+    version: str = "",
+    image_url: str | None = "https://resources.tidal.com/images/cover.jpg",
+    external_ids: set[tuple[ExternalID, str]] | None = None,
+) -> Album:
+    """Build a synthetic provider Album."""
+    artist = Artist(
+        item_id=f"artist-{artist_name.lower().replace(' ', '-')}",
+        provider=provider_instance,
+        name=artist_name,
+        provider_mappings={
+            ProviderMapping(
+                item_id=f"artist-{artist_name.lower().replace(' ', '-')}",
+                provider_domain=provider_domain,
+                provider_instance=provider_instance,
+                available=True,
+                in_library=in_library,
+            )
+        },
+    )
+    album = Album(
+        item_id=item_id,
+        provider=provider_instance,
+        name=name,
+        version=version,
+        year=year,
+        artists=UniqueList([artist]),
+        external_ids=external_ids or set(),
+        provider_mappings={
+            ProviderMapping(
+                item_id=item_id,
+                provider_domain=provider_domain,
+                provider_instance=provider_instance,
+                available=True,
+                in_library=in_library,
+            )
+        },
+    )
+    if image_url:
+        album.metadata.images = UniqueList(
+            [
+                MediaItemImage(
+                    type=ImageType.THUMB,
+                    path=image_url,
+                    provider=provider_instance,
+                    remotely_accessible=image_url.startswith("http"),
+                )
+            ]
+        )
+    return album
+
+
+def _make_fake_streaming_provider(
+    instance_id: str,
+    domain: str,
+    name: str,
+    albums: list[Album],
+) -> MagicMock:
+    """Create a synthetic streaming MusicProvider mock backed by an in-memory album list."""
+    prov = MagicMock(spec=MusicProvider)
+    prov.instance_id = instance_id
+    prov.domain = domain
+    prov.name = name
+    prov.type = ProviderType.MUSIC
+    prov.available = True
+    prov.is_streaming_provider = True
+    prov.supported_media_types = {MediaType.ALBUM, MediaType.ARTIST, MediaType.TRACK}
+    prov.supported_features = {ProviderFeature.SEARCH}
+
+    albums_by_id = {album.item_id: album for album in albums}
+
+    async def _search(_search_query: str, _media_types: Any, limit: int = 5) -> Any:
+        result = MagicMock()
+        result.albums = list(albums)[:limit]
+        result.artists = []
+        result.tracks = []
+        result.playlists = []
+        result.audiobooks = []
+        result.podcasts = []
+        result.radio = []
+        return result
+
+    async def _get_album(prov_album_id: str) -> Album:
+        if prov_album_id not in albums_by_id:
+            raise MediaNotFoundError(f"Album {prov_album_id} not found on {instance_id}")
+        return albums_by_id[prov_album_id]
+
+    async def _get_album_tracks(_prov_album_id: str) -> list[Track]:
+        return []
+
+    prov.search = AsyncMock(side_effect=_search)
+    prov.get_album = AsyncMock(side_effect=_get_album)
+    prov.get_album_tracks = AsyncMock(side_effect=_get_album_tracks)
+    return prov
+
+
+async def test_removing_provider_keeps_curated_albums_greyed_out(mass: MusicAssistant) -> None:
+    """Deleting Tidal retains in-library albums as greyed out while pruning cached ones."""
+    curated = _make_album(
+        "tidal-talktalk",
+        TIDAL_INSTANCE,
+        "tidal",
+        "The Very Best Of",
+        "Talk Talk",
+        in_library=True,
+        year=1997,
+    )
+    cached_only = _make_album(
+        "tidal-cached",
+        TIDAL_INSTANCE,
+        "tidal",
+        "Incidental Cached Album",
+        "Some Random Artist",
+        in_library=False,
+        year=2001,
+    )
+    db_curated = await mass.music.albums.add_item_to_library(curated)
+    db_cached = await mass.music.albums.add_item_to_library(cached_only)
+    curated_id = int(db_curated.item_id)
+    cached_id = int(db_cached.item_id)
+
+    # Delete the Tidal provider completely
+    await mass.music.cleanup_provider(TIDAL_INSTANCE)
+
+    # Curated album survives, greyed out (zero mappings -> available=False), artists & cover intact
+    retained = await mass.music.albums.get_library_item(curated_id)
+    assert retained.name == "The Very Best Of"
+    assert [a.name for a in retained.artists] == ["Talk Talk"]
+    assert retained.provider_mappings == set()
+    assert retained.available is False
+    assert retained.metadata.images is not None
+    assert len(retained.metadata.images) == 1
+
+    # Still listed in the user's library and counted
+    listed = await mass.music.albums.library_items()
+    assert [int(a.item_id) for a in listed] == [curated_id]
+    assert await mass.music.albums.library_count() == 1
+
+    # Incidental cached album (in_library=False) WAS cleaned up
+    with pytest.raises(MediaNotFoundError):
+        await mass.music.albums.get_library_item(cached_id)
+
+    # Periodic database cleanup must also preserve the retained album and its artist
+    await mass.music._cleanup_database()
+    after_cleanup = await mass.music.albums.get_library_item(curated_id)
+    assert [a.name for a in after_cleanup.artists] == ["Talk Talk"]
+
+    # Explicit removal by the user still deletes the album cleanly
+    await mass.music.albums.remove_item_from_library(curated_id)
+    with pytest.raises(MediaNotFoundError):
+        await mass.music.albums.get_library_item(curated_id)
+    assert await mass.music.albums.library_count() == 0
+
+
+async def test_refresh_item_rejects_wrong_artist_substitutions(mass: MusicAssistant) -> None:
+    """Talk Talk/Hall & Oates and Dire Straits/BARTAN patterns must never corrupt albums."""
+    talk_talk = await mass.music.albums.add_item_to_library(
+        _make_album(
+            "tidal-tt",
+            TIDAL_INSTANCE,
+            "tidal",
+            "The Very Best Of",
+            "Talk Talk",
+            in_library=True,
+            year=1997,
+        )
+    )
+    dire_straits = await mass.music.albums.add_item_to_library(
+        _make_album(
+            "tidal-ds",
+            TIDAL_INSTANCE,
+            "tidal",
+            "Money For Nothing",
+            "Dire Straits",
+            in_library=True,
+            year=1988,
+        )
+    )
+
+    # Remove Tidal so both albums are greyed out
+    await mass.music.cleanup_provider(TIDAL_INSTANCE)
+
+    # Spotify only returns unrelated artists with identical album titles
+    hall_oates = _make_album(
+        "sp-ho",
+        SPOTIFY_INSTANCE,
+        "spotify",
+        "The Very Best Of",
+        "Daryl Hall & John Oates",
+        in_library=False,
+        year=2001,
+    )
+    bartan = _make_album(
+        "sp-bartan",
+        SPOTIFY_INSTANCE,
+        "spotify",
+        "Money For Nothing",
+        "BARTAN",
+        in_library=False,
+        year=2022,
+    )
+    spotify = _make_fake_streaming_provider(
+        SPOTIFY_INSTANCE, "spotify", "Spotify", [hall_oates, bartan]
+    )
+
+    assert talk_talk.uri is not None
+    assert dire_straits.uri is not None
+    with (
+        patch.object(
+            type(mass.music), "providers", new_callable=PropertyMock, return_value=[spotify]
+        ),
+        patch.object(mass, "get_provider", return_value=spotify),
+    ):
+        with pytest.raises(MediaNotFoundError):
+            await mass.music.refresh_item(talk_talk.uri)
+        with pytest.raises(MediaNotFoundError):
+            await mass.music.refresh_item(dire_straits.uri)
+
+    # Neither album was overwritten or linked to the wrong artist
+    tt_after = await mass.music.albums.get_library_item(int(talk_talk.item_id))
+    assert tt_after.name == "The Very Best Of"
+    assert [a.name for a in tt_after.artists] == ["Talk Talk"]
+    assert tt_after.provider_mappings == set()
+    assert tt_after.available is False
+
+    ds_after = await mass.music.albums.get_library_item(int(dire_straits.item_id))
+    assert ds_after.name == "Money For Nothing"
+    assert [a.name for a in ds_after.artists] == ["Dire Straits"]
+    assert ds_after.provider_mappings == set()
+    assert ds_after.available is False
+
+
+async def test_reconcile_greyed_out_album_propose_confirm_undo_and_retry(
+    mass: MusicAssistant,
+) -> None:
+    """Full lifecycle: remove Tidal -> propose -> confirm -> undo -> second match attempt."""
+    album = await mass.music.albums.add_item_to_library(
+        _make_album(
+            "tidal-ds",
+            TIDAL_INSTANCE,
+            "tidal",
+            "Money For Nothing",
+            "Dire Straits",
+            in_library=True,
+            year=1988,
+        )
+    )
+    album_id = int(album.item_id)
+
+    # 1. Remove Tidal -> album stays in library, greyed out
+    await mass.music.cleanup_provider(TIDAL_INSTANCE)
+    greyed = await mass.music.albums.get_library_item(album_id)
+    assert greyed.available is False
+
+    # Spotify has an unrelated BARTAN album, a matching Dire Straits (1988),
+    # and a plausible 2022 remaster (needs confirmation due to year diff)
+    bartan = _make_album(
+        "sp-bartan",
+        SPOTIFY_INSTANCE,
+        "spotify",
+        "Money For Nothing",
+        "BARTAN",
+        year=2022,
+    )
+    sp_match = _make_album(
+        "sp-ds-1988",
+        SPOTIFY_INSTANCE,
+        "spotify",
+        "Money For Nothing",
+        "Dire Straits",
+        year=1988,
+    )
+    sp_remaster = _make_album(
+        "sp-ds-2022",
+        SPOTIFY_INSTANCE,
+        "spotify",
+        "Money For Nothing",
+        "Dire Straits",
+        year=2022,
+    )
+    apple_match = _make_album(
+        "am-ds-1988",
+        APPLE_INSTANCE,
+        "apple_music",
+        "Money For Nothing",
+        "Dire Straits",
+        year=1988,
+    )
+    spotify = _make_fake_streaming_provider(
+        SPOTIFY_INSTANCE, "spotify", "Spotify", [bartan, sp_match, sp_remaster]
+    )
+    apple = _make_fake_streaming_provider(
+        APPLE_INSTANCE, "apple_music", "Apple Music", [apple_match]
+    )
+
+    def _get_provider(prov_id: str, **_kwargs: Any) -> Any:
+        if prov_id in (SPOTIFY_INSTANCE, "spotify"):
+            return spotify
+        if prov_id in (APPLE_INSTANCE, "apple_music"):
+            return apple
+        return None
+
+    with (
+        patch.object(
+            type(mass.music),
+            "providers",
+            new_callable=PropertyMock,
+            return_value=[spotify, apple],
+        ),
+        patch.object(mass, "get_provider", side_effect=_get_provider),
+    ):
+        # 2. Propose candidates for user confirmation: BARTAN is excluded, matches come first
+        candidates = await mass.music.albums.match_candidates(album_id)
+        candidate_ids = [c["item_id"] for c in candidates]
+        assert "sp-bartan" not in candidate_ids
+        assert "sp-ds-1988" in candidate_ids
+        assert "am-ds-1988" in candidate_ids
+        assert "sp-ds-2022" in candidate_ids
+        by_id = {c["item_id"]: c for c in candidates}
+        assert by_id["sp-ds-1988"]["evidence"] == "match"
+        assert by_id["sp-ds-2022"]["evidence"] == "needs_confirmation"
+
+        # 3. User confirms Spotify match -> album becomes playable, canonical identity preserved
+        confirmed = await mass.music.albums.confirm_match(album_id, SPOTIFY_INSTANCE, "sp-ds-1988")
+        assert confirmed.available is True
+        assert confirmed.name == "Money For Nothing"
+        assert [a.name for a in confirmed.artists] == ["Dire Straits"]
+        assert {(pm.provider_instance, pm.item_id) for pm in confirmed.provider_mappings} == {
+            (SPOTIFY_INSTANCE, "sp-ds-1988")
+        }
+
+        history = await mass.music.albums.relink_history(album_id)
+        assert len(history) == 1
+        assert history[0]["undone"] is False
+        assert history[0]["provider_item_id"] == "sp-ds-1988"
+
+        # 4. User withdraws (undoes) the Spotify match -> returns to greyed out, NOT deleted
+        undone = await mass.music.albums.undo_match(album_id)
+        assert undone.available is False
+        assert undone.provider_mappings == set()
+        assert [a.name for a in undone.artists] == ["Dire Straits"]
+
+        history_after = await mass.music.albums.relink_history(album_id)
+        assert history_after[0]["undone"] is True
+
+        # 5. Second matching attempt skips the rejected Spotify match and links Apple Music instead
+        assert undone.uri is not None
+        rematched = await mass.music.refresh_item(undone.uri)
+        assert rematched is not None
+        assert rematched.available is True
+        assert {(pm.provider_instance, pm.item_id) for pm in rematched.provider_mappings} == {
+            (APPLE_INSTANCE, "am-ds-1988")
+        }
+
+
+async def test_migration_seeds_only_in_library_and_favorited_albums(mass: MusicAssistant) -> None:
+    """Migration v76->v77 seeds retention only for in_library=1 and favorited albums."""
+    in_lib = await mass.music.albums.add_item_to_library(
+        _make_album("t1", TIDAL_INSTANCE, "tidal", "In Library", "Artist A", in_library=True)
+    )
+    cached = await mass.music.albums.add_item_to_library(
+        _make_album("t2", TIDAL_INSTANCE, "tidal", "Cached Only", "Artist B", in_library=False)
+    )
+    # Clear retention table to simulate pre-migration v76 state
+    await mass.music.database.execute(f"DELETE FROM {DB_TABLE_LIBRARY_RETENTION}")
+    await mass.music.database.commit()
+
+    async def _noop_create_tables() -> None:
+        return None
+
+    await _migrate_library_retention(mass.music.database, mass.music.logger, _noop_create_tables)
+    # Run twice to verify idempotency
+    await _migrate_library_retention(mass.music.database, mass.music.logger, _noop_create_tables)
+
+    assert await mass.music.albums.is_retained(int(in_lib.item_id)) is True
+    assert await mass.music.albums.is_retained(int(cached.item_id)) is False

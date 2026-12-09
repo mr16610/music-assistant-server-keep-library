@@ -37,6 +37,7 @@ from music_assistant.constants import (
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
     DB_TABLE_GENRES,
     DB_TABLE_LEGACY_PLAYLOG,
+    DB_TABLE_LIBRARY_RETENTION,
     DB_TABLE_LOUDNESS_MEASUREMENTS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
@@ -1476,6 +1477,9 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
         # Spotify lists its tracks and albums as lossless when it plays them losslessly
         await _store_lossless_spotify_audio_format(mass, database, logger)
 
+    if prev_version <= 76:
+        await _migrate_library_retention(database, logger, create_tables)
+
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and
     # repairs them after any migration that rewrote rows without the sync triggers active
@@ -2293,3 +2297,31 @@ async def _store_lossless_spotify_audio_format(
         )
     except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
         logger.warning("Could not store the lossless format of Spotify tracks: %s", err)
+
+
+async def _migrate_library_retention(
+    database: DatabaseConnection,
+    logger: logging.Logger,
+    create_tables: Callable[[], Awaitable[None]],
+) -> None:
+    """
+    Create retention and relink tables and seed retention for existing in-library albums.
+
+    Idempotent and never raises so an existing library database is never reset.
+    """
+    try:
+        await create_tables()
+        await database.execute(
+            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
+            f"SELECT DISTINCT 'album', item_id, 'migration_in_library' "
+            f"FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = 'album' AND in_library = 1"
+        )
+        await database.execute(
+            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
+            f"SELECT DISTINCT 'album', item_id, 'migration_favorite' "
+            f"FROM {DB_TABLE_FAVORITES} "
+            "WHERE media_type = 'album' AND favorite = 1"
+        )
+    except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
+        logger.warning("Could not seed library retention table: %s", err)

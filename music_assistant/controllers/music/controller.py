@@ -72,6 +72,8 @@ from music_assistant.constants import (
     CONF_PROVIDERS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
+    DB_TABLE_FAVORITES,
+    DB_TABLE_LIBRARY_RETENTION,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
@@ -2065,7 +2067,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 item_id = media_item.item_id
                 break
         else:
-            # try to find a substitute using search
+            # For library albums, use strict validated relinking without overwriting
+            # canonical identity (prevents substituting unrelated artists on title search).
+            if library_id is not None and media_type == MediaType.ALBUM:
+                return await self.albums.relink_album(library_id)
+            # try to find a validated substitute using search for other media types
             searchresult = await self.search(media_item.name, [media_item.media_type], 20)
             result: Sequence[MediaItemType | ItemMapping]
             if media_item.media_type == MediaType.ARTIST:
@@ -2725,6 +2731,24 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
 
         # always clear cache when a provider is removed
         await self.mass.cache.clear()
+
+        # retain curated (in_library or favorited) albums before removing provider mappings
+        # so removing a music service greys them out instead of deleting them
+        await self.database.execute(
+            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
+            f"SELECT DISTINCT 'album', item_id, 'provider_removed' "
+            f"FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = 'album' AND provider_instance = :provider_instance "
+            "AND in_library = 1",
+            {"provider_instance": provider_instance},
+        )
+        await self.database.execute(
+            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
+            f"SELECT DISTINCT 'album', item_id, 'favorite' "
+            f"FROM {DB_TABLE_FAVORITES} "
+            "WHERE media_type = 'album' AND favorite = 1",
+        )
+        await self.database.commit()
 
         # cleanup media items from db matched to deleted provider
         self.logger.info(

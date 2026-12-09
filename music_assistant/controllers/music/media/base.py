@@ -66,9 +66,12 @@ from music_assistant.constants import (
     DB_TABLE_FAVORITES,
     DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+    DB_TABLE_LIBRARY_RETENTION,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_RELINK_OPERATIONS,
+    DB_TABLE_RELINK_REJECTIONS,
     DB_TABLE_TRACK_ARTISTS,
     EXTERNAL_ID_PROVIDER,
     MASS_LOGGER_NAME,
@@ -464,6 +467,10 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                     else:
                         library_id = await self._add_library_item(item)
                         new_item = True
+            if self.media_type == MediaType.ALBUM and any(
+                pm.in_library for pm in item.provider_mappings
+            ):
+                await self.retain_item(library_id, source="in_library")
         if new_item and item.favorite is not None and item.provider != "library":
             # the state the item's own source reports, as a sync of that source would record
             # it; some providers stamp the item with their domain, the mapping names the instance
@@ -576,6 +583,19 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         await self.mass.music.database.delete(
             DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
             {"media_type": self.media_type.value, "media_id": db_id},
+        )
+        # clear retention and relink records on explicit library removal
+        await self.mass.music.database.delete(
+            DB_TABLE_LIBRARY_RETENTION,
+            {"media_type": self.media_type.value, "item_id": db_id},
+        )
+        await self.mass.music.database.delete(
+            DB_TABLE_RELINK_OPERATIONS,
+            {"media_type": self.media_type.value, "item_id": db_id},
+        )
+        await self.mass.music.database.delete(
+            DB_TABLE_RELINK_REJECTIONS,
+            {"media_type": self.media_type.value, "item_id": db_id},
         )
         # NOTE: this does not delete any references to this item in other records,
         # this is handled/overridden in the mediatype specific controllers
@@ -725,6 +745,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             genre_ids=genre,
             played_only=played_only,
             in_library_only=True,
+            include_retained=provider is None,
             summary=summary,
             collapse_collections=collapse_collections,
             reachable_via=reachable_via,
@@ -1800,11 +1821,43 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             if not (x.provider_instance == provider_instance_id and x.item_id == provider_item_id)
         }
         if not remaining_mappings:
-            # this was the last mapping, so remove the entire library item, which also
-            # clears its provider mapping rows. Dropping those rows up front would leave
-            # the item behind without any mappings if the removal itself fails.
-            with suppress(MediaNotFoundError):
-                await self.remove_item_from_library(db_id)
+            if not await self.is_retained(db_id):
+                # this was the last mapping, so remove the entire library item, which also
+                # clears its provider mapping rows. Dropping those rows up front would leave
+                # the item behind without any mappings if the removal itself fails.
+                with suppress(MediaNotFoundError):
+                    await self.remove_item_from_library(db_id)
+                return
+            await self._delete_removed_mapping_analysis(
+                db_id, library_item.provider_mappings, remaining_mappings
+            )
+            await self.mass.music.database.delete(
+                DB_TABLE_PROVIDER_MAPPINGS,
+                {
+                    "media_type": self.media_type.value,
+                    "item_id": db_id,
+                    "provider_instance": provider_instance_id,
+                    "provider_item_id": provider_item_id,
+                },
+            )
+            await self.mass.music.database.delete(
+                DB_TABLE_MEDIA_PROGRESS,
+                {
+                    "media_type": self.media_type.value,
+                    "item_id": provider_item_id,
+                    "provider": provider_instance_id,
+                },
+            )
+            await self.mass.music.bookmarks.remove_copy(
+                self.media_type, provider_instance_id, provider_item_id
+            )
+            library_item.provider_mappings = set()
+            images_changed = await self._remove_provider_images(
+                db_id, provider_instance_id, local_only=True
+            )
+            if not SUPPRESS_MEDIA_ITEM_UPDATES.get():
+                event_item = await self.get_library_item(db_id) if images_changed else library_item
+                self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, event_item.uri, event_item)
             return
 
         await self._delete_removed_mapping_analysis(
@@ -1881,11 +1934,35 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             x for x in library_item.provider_mappings if x.provider_instance != provider_instance_id
         }
         if not remaining_mappings:
-            # these were the last mappings, so remove the entire library item, which also
-            # clears its provider mapping rows. Dropping those rows up front would leave
-            # the item behind without any mappings if the removal itself fails.
-            with suppress(MediaNotFoundError):
-                await self.remove_item_from_library(db_id)
+            if not await self.is_retained(db_id):
+                # these were the last mappings, so remove the entire library item, which also
+                # clears its provider mapping rows. Dropping those rows up front would leave
+                # the item behind without any mappings if the removal itself fails.
+                with suppress(MediaNotFoundError):
+                    await self.remove_item_from_library(db_id)
+                return
+            await self._delete_removed_mapping_analysis(
+                db_id, library_item.provider_mappings, remaining_mappings
+            )
+            await self.mass.music.database.delete(
+                DB_TABLE_PROVIDER_MAPPINGS,
+                {
+                    "media_type": self.media_type.value,
+                    "item_id": db_id,
+                    "provider_instance": provider_instance_id,
+                },
+            )
+            for prov_mapping in library_item.provider_mappings:
+                await self.mass.music.bookmarks.remove_copy(
+                    self.media_type, provider_instance_id, prov_mapping.item_id
+                )
+            library_item.provider_mappings = set()
+            images_changed = await self._remove_provider_images(
+                db_id, provider_instance_id, local_only=True
+            )
+            if not SUPPRESS_MEDIA_ITEM_UPDATES.get():
+                event_item = await self.get_library_item(db_id) if images_changed else library_item
+                self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, event_item.uri, event_item)
             return
 
         await self._delete_removed_mapping_analysis(
@@ -2192,6 +2269,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             in_library_only: bool = False,
             summary: bool = False,
             *,
+            include_retained: bool = False,
             collapse_collections: Literal[True],
             reachable_via: list[str] | None = None,
             random_seed: int | None = None,
@@ -2215,6 +2293,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             in_library_only: bool = False,
             summary: bool = False,
             *,
+            include_retained: bool = False,
             collapse_collections: Literal[False] = False,
             reachable_via: list[str] | None = None,
             random_seed: int | None = None,
@@ -2238,6 +2317,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             in_library_only: bool = False,
             summary: bool = False,
             *,
+            include_retained: bool = False,
             collapse_collections: bool,
             reachable_via: list[str] | None = None,
             random_seed: int | None = None,
@@ -2261,6 +2341,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         in_library_only: bool = False,
         summary: bool = False,
         *,
+        include_retained: bool = False,
         collapse_collections: bool = False,
         reachable_via: list[str] | None = None,
         random_seed: int | None = None,
@@ -2310,6 +2391,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 limit=limit,
                 offset=offset,
                 in_library_only=in_library_only,
+                include_retained=include_retained,
                 reachable_via=reachable_via,
                 sort_field=sort_field,
                 random_seed=random_seed,
@@ -2325,6 +2407,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 provider_filter=provider_filter,
                 played_only=played_only,
                 in_library_only=in_library_only,
+                include_retained=include_retained,
                 reachable_via=reachable_via,
             )
         # build and execute final query
@@ -2355,6 +2438,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                     genre_ids=None,
                     provider_filter=provider_filter,
                     in_library_only=in_library_only,
+                    include_retained=include_retained,
                     reachable_via=reachable_via,
                 )
                 scope_query, _ = self._build_final_query(scope_parts, join_parts, summary=summary)
@@ -2413,7 +2497,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             for db_row in db_rows
         ]
 
-    async def get_library_items_count_by_query(
+    async def get_library_items_count_by_query(  # noqa: PLR0913
         self,
         favorite: bool | None = None,
         search: str | None = None,
@@ -2425,6 +2509,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         played_only: bool = False,
         in_library_only: bool = False,
         *,
+        include_retained: bool = False,
         reachable_via: list[str] | None = None,
     ) -> int:
         """
@@ -2453,6 +2538,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             provider_filter=provider_filter,
             played_only=played_only,
             in_library_only=in_library_only,
+            include_retained=include_retained,
             reachable_via=reachable_via,
         )
         sql_query = f"SELECT DISTINCT {self.db_table}.item_id FROM {self.db_table}"
@@ -3101,6 +3187,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             extra_query_parts=[*(extra_query_parts or []), *self.listing_filter(query_params)],
             extra_query_params=query_params,
             in_library_only=True,
+            include_retained=True,
         )
 
     def _listing_filter_clause(self, query_params: dict[str, Any]) -> str | None:
@@ -3155,6 +3242,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         limit: int = 500,
         offset: int = 0,
         in_library_only: bool = False,
+        include_retained: bool = False,
         reachable_via: list[str] | None = None,
         random_seed: int | None = None,
     ) -> None:
@@ -3172,6 +3260,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             provider_filter=provider_filter,
             played_only=played_only,
             in_library_only=in_library_only,
+            include_retained=include_retained,
             reachable_via=reachable_via,
         )
 
@@ -3213,6 +3302,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         provider_filter: list[str] | None,
         played_only: bool = False,
         in_library_only: bool = False,
+        include_retained: bool = False,
         reachable_via: list[str] | None = None,
     ) -> None:
         """Apply search, favorite, and provider filters."""
@@ -3239,7 +3329,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         # Apply the provider filter
         if provider_filter or in_library_only:
             query_parts.append(
-                self._provider_filter_clause(query_params, provider_filter, in_library_only)
+                self._provider_filter_clause(
+                    query_params, provider_filter, in_library_only, include_retained
+                )
             )
         # Apply the reachability filter, independent of the (in-library) provider filter above
         if reachable_via is not None:
@@ -3278,6 +3370,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         query_params: dict[str, Any],
         provider_filter: list[str] | None,
         in_library_only: bool = False,
+        include_retained: bool = False,
     ) -> str:
         """
         Return the SQL clause that restricts items by their provider mappings.
@@ -3288,6 +3381,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param query_params: Query params dict; the clause's bound params are added to it.
         :param provider_filter: Only match items mapped to one of these provider instances.
         :param in_library_only: Only match provider mappings that are in the provider's library.
+        :param include_retained: Also match explicitly retained items (including zero-mapping items).
         """
         # NOTE: provider mapping filters are applied as a correlated EXISTS subquery
         # instead of a JOIN + GROUP BY, so SQLite can stream results straight from the
@@ -3306,7 +3400,20 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 provider_conditions.append(f"provider_mappings.provider_instance = :{param_name}")
                 query_params[param_name] = prov
             conditions.append(f"({' OR '.join(provider_conditions)})")
-        return f"EXISTS(SELECT 1 FROM provider_mappings WHERE {' AND '.join(conditions)})"
+        mapping_clause = (
+            f"EXISTS(SELECT 1 FROM provider_mappings WHERE {' AND '.join(conditions)})"
+        )
+        if include_retained and in_library_only:
+            retained_clause = (
+                f"(EXISTS(SELECT 1 FROM {DB_TABLE_LIBRARY_RETENTION} lr "
+                f"WHERE lr.item_id = {self.db_table}.item_id "
+                "AND lr.media_type = :provider_media_type) "
+                "AND NOT EXISTS(SELECT 1 FROM provider_mappings pm_any "
+                f"WHERE pm_any.item_id = {self.db_table}.item_id "
+                "AND pm_any.media_type = :provider_media_type))"
+            )
+            return f"({mapping_clause} OR {retained_clause})"
+        return mapping_clause
 
     def _get_sort_sql(self, field: SortField, direction: SortDirection | None) -> str:
         """
@@ -3883,8 +3990,63 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             return MediaItemMetadata()
         return MediaItemMetadata.from_dict(json_loads(raw_metadata))
 
+    @final
+    async def retain_item(self, db_id: int, source: str = "library") -> None:
+        """
+        Mark a library item as explicitly retained so provider removal will not delete it.
+
+        :param db_id: The library (database) id of the item.
+        :param source: Reason or provenance for retention.
+        """
+        await self.mass.music.database.execute(
+            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
+            "VALUES (:media_type, :item_id, :source)",
+            {"media_type": self.media_type.value, "item_id": db_id, "source": source},
+        )
+
+    @final
+    async def is_retained(self, db_id: int) -> bool:
+        """
+        Return whether a library item must survive losing its last provider mapping.
+
+        Albums in `library_retention` are retained directly; artists and tracks linked to
+        a retained album are also preserved so the album keeps its artist names and tracks.
+
+        :param db_id: The library (database) id of the item.
+        """
+        row = await self.mass.music.database.get_row(
+            DB_TABLE_LIBRARY_RETENTION,
+            {"media_type": self.media_type.value, "item_id": db_id},
+        )
+        if row is not None:
+            return True
+        if self.media_type == MediaType.ARTIST:
+            count = await self.mass.music.database.get_count_from_query(
+                f"SELECT 1 FROM {DB_TABLE_ALBUM_ARTISTS} aa "
+                f"JOIN {DB_TABLE_LIBRARY_RETENTION} lr "
+                "ON lr.media_type = 'album' AND lr.item_id = aa.album_id "
+                "WHERE aa.artist_id = :item_id",
+                {"item_id": db_id},
+            )
+            return count > 0
+        if self.media_type == MediaType.TRACK:
+            count = await self.mass.music.database.get_count_from_query(
+                f"SELECT 1 FROM {DB_TABLE_ALBUM_TRACKS} at "
+                f"JOIN {DB_TABLE_LIBRARY_RETENTION} lr "
+                "ON lr.media_type = 'album' AND lr.item_id = at.album_id "
+                "WHERE at.track_id = :item_id",
+                {"item_id": db_id},
+            )
+            return count > 0
+        return False
+
     async def _remove_provider_images(
-        self, db_id: int, provider_instance_id: str, paths: set[str] | None = None
+        self,
+        db_id: int,
+        provider_instance_id: str,
+        paths: set[str] | None = None,
+        *,
+        local_only: bool = False,
     ) -> bool:
         """
         Remove images belonging to a provider from a library item's stored metadata.
@@ -3892,6 +4054,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param db_id: The library (database) id of the item.
         :param provider_instance_id: The provider instance whose images should be removed.
         :param paths: Only remove the provider's images with these paths (all when None).
+        :param local_only: Only remove non-remotely-accessible images (keeps remote cover URLs
+            for retained unavailable items).
         :return: True if any images were removed and the db record was updated.
         """
         metadata = await self._get_stored_metadata(db_id)
@@ -3900,7 +4064,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         remaining = UniqueList(
             img
             for img in metadata.images
-            if img.provider != provider_instance_id or (paths is not None and img.path not in paths)
+            if img.provider != provider_instance_id
+            or (paths is not None and img.path not in paths)
+            or (local_only and img.remotely_accessible)
         )
         if len(remaining) == len(metadata.images):
             # nothing to remove
