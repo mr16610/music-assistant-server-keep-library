@@ -239,6 +239,32 @@ async def test_removing_provider_keeps_curated_albums_greyed_out(
     assert await mass.music.albums.library_count() == 1
 
 
+@pytest.mark.parametrize(
+    ("instance", "domain"), [(TIDAL_INSTANCE, "tidal"), (SPOTIFY_INSTANCE, "spotify")]
+)
+async def test_readded_source_library_import_reuses_retained_album(
+    mass: MusicAssistant, instance: str, domain: str
+) -> None:
+    """A saved release imported from a re-added source relinks its original library row."""
+    original = await mass.music.albums.add_item_to_library(
+        _make_album("source-release", instance, domain, "Talk Talk", "Talk Talk")
+    )
+    await mass.music.cleanup_provider(instance)
+    greyed = await mass.music.albums.get_library_item(original.item_id)
+    assert not greyed.available
+    assert not greyed.provider_mappings
+
+    replacement = f"{domain}--NewAccount"
+    # A newly configured instance imports provider-library albums through this path.
+    imported = await mass.music.albums.add_item_to_library(
+        _make_album("source-release", replacement, domain, "Talk Talk", "Talk Talk")
+    )
+    assert imported.item_id == original.item_id
+    assert imported.available
+    assert {mapping.provider_instance for mapping in imported.provider_mappings} == {replacement}
+    assert await mass.music.albums.library_count() == 1
+
+
 async def test_refresh_item_rejects_wrong_artist_substitutions(mass: MusicAssistant) -> None:
     """Talk Talk/Hall & Oates and Dire Straits/BARTAN patterns must never corrupt albums."""
     talk_talk = await mass.music.albums.add_item_to_library(
