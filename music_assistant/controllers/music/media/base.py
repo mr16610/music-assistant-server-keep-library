@@ -3391,8 +3391,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             f"provider_mappings.item_id = {self.db_table}.item_id",
             "provider_mappings.media_type = :provider_media_type",
         ]
-        if in_library_only:
-            conditions.append("provider_mappings.in_library = 1")
+        mapping_match = " AND ".join(conditions)
         if provider_filter:
             provider_conditions = []
             for idx, prov in enumerate(provider_filter):
@@ -3400,19 +3399,25 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 provider_conditions.append(f"provider_mappings.provider_instance = :{param_name}")
                 query_params[param_name] = prov
             conditions.append(f"({' OR '.join(provider_conditions)})")
-        mapping_clause = (
+        visible_mapping = (
             f"EXISTS(SELECT 1 FROM provider_mappings WHERE {' AND '.join(conditions)})"
         )
+        if in_library_only:
+            conditions.append("provider_mappings.in_library = 1")
+        mapping_clause = f"EXISTS(SELECT 1 FROM provider_mappings WHERE {' AND '.join(conditions)})"
         if include_retained and in_library_only:
             retained_clause = (
-                f"(EXISTS(SELECT 1 FROM {DB_TABLE_LIBRARY_RETENTION} lr "
+                f"EXISTS(SELECT 1 FROM {DB_TABLE_LIBRARY_RETENTION} lr "
                 f"WHERE lr.item_id = {self.db_table}.item_id "
-                "AND lr.media_type = :provider_media_type) "
-                "AND NOT EXISTS(SELECT 1 FROM provider_mappings pm_any "
-                f"WHERE pm_any.item_id = {self.db_table}.item_id "
-                "AND pm_any.media_type = :provider_media_type))"
+                "AND lr.media_type = :provider_media_type)"
             )
-            return f"({mapping_clause} OR {retained_clause})"
+            if provider_filter is None:
+                return f"({mapping_clause} OR {retained_clause})"
+            unmapped = f"NOT EXISTS(SELECT 1 FROM provider_mappings WHERE {mapping_match})"
+            visible_or_unmapped = (
+                f"({visible_mapping} OR {unmapped})" if provider_filter else unmapped
+            )
+            return f"({mapping_clause} OR ({retained_clause} AND {visible_or_unmapped}))"
         return mapping_clause
 
     def _get_sort_sql(self, field: SortField, direction: SortDirection | None) -> str:

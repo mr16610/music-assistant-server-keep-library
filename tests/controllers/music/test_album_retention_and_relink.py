@@ -23,7 +23,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
-from music_assistant.constants import DB_TABLE_LIBRARY_RETENTION
+from music_assistant.constants import CONF_PROVIDERS, DB_TABLE_LIBRARY_RETENTION
 from music_assistant.controllers.music.migrations import _migrate_library_retention
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
@@ -144,12 +144,17 @@ def _make_fake_streaming_provider(
     return prov
 
 
-async def test_removing_provider_keeps_curated_albums_greyed_out(mass: MusicAssistant) -> None:
-    """Deleting Tidal retains in-library albums as greyed out while pruning cached ones."""
+@pytest.mark.parametrize(
+    ("instance", "domain"), [(TIDAL_INSTANCE, "tidal"), (SPOTIFY_INSTANCE, "spotify")]
+)
+async def test_removing_provider_keeps_curated_albums_greyed_out(
+    mass: MusicAssistant, instance: str, domain: str
+) -> None:
+    """Deleting a music source retains in-library albums while pruning cached ones."""
     curated = _make_album(
         "tidal-talktalk",
-        TIDAL_INSTANCE,
-        "tidal",
+        instance,
+        domain,
         "The Very Best Of",
         "Talk Talk",
         in_library=True,
@@ -157,8 +162,8 @@ async def test_removing_provider_keeps_curated_albums_greyed_out(mass: MusicAssi
     )
     cached_only = _make_album(
         "tidal-cached",
-        TIDAL_INSTANCE,
-        "tidal",
+        instance,
+        domain,
         "Incidental Cached Album",
         "Some Random Artist",
         in_library=False,
@@ -166,11 +171,27 @@ async def test_removing_provider_keeps_curated_albums_greyed_out(mass: MusicAssi
     )
     db_curated = await mass.music.albums.add_item_to_library(curated)
     db_cached = await mass.music.albums.add_item_to_library(cached_only)
+    with_alternative = _make_album(
+        "with-alternative", instance, domain, "Second Album", "Another Artist", in_library=True
+    )
+    with_alternative.provider_mappings.add(
+        ProviderMapping(
+            item_id="apple-catalog-album",
+            provider_instance=APPLE_INSTANCE,
+            provider_domain="apple_music",
+            in_library=False,
+        )
+    )
+    db_alternative = await mass.music.albums.add_item_to_library(with_alternative)
     curated_id = int(db_curated.item_id)
     cached_id = int(db_cached.item_id)
 
-    # Delete the Tidal provider completely
-    await mass.music.cleanup_provider(TIDAL_INSTANCE)
+    # Use the same config removal entry point as the source settings dialog.
+    config_key = f"{CONF_PROVIDERS}/{instance}"
+    mass.config.set(config_key, {"domain": domain, "type": ProviderType.MUSIC.value})
+    with patch.object(mass.webserver.auth, "cleanup_user_shortcuts", new_callable=AsyncMock):
+        await mass.config.remove_provider_config(instance)
+    assert mass.config.get(config_key) is None
 
     # Curated album survives, greyed out (zero mappings -> available=False), artists & cover intact
     retained = await mass.music.albums.get_library_item(curated_id)
@@ -183,8 +204,24 @@ async def test_removing_provider_keeps_curated_albums_greyed_out(mass: MusicAssi
 
     # Still listed in the user's library and counted
     listed = await mass.music.albums.library_items()
-    assert [int(a.item_id) for a in listed] == [curated_id]
-    assert await mass.music.albums.library_count() == 1
+    assert {a.item_id for a in listed} == {db_curated.item_id, db_alternative.item_id}
+    assert await mass.music.albums.library_count() == 2
+    alternate = await mass.music.albums.get_library_item(db_alternative.item_id)
+    assert alternate.available
+    assert {mapping.provider_instance for mapping in alternate.provider_mappings} == {
+        APPLE_INSTANCE
+    }
+    assert await mass.music.albums.library_items(provider=APPLE_INSTANCE) == []
+    with patch.object(mass.music.albums, "_ensure_provider_filter", return_value=[APPLE_INSTANCE]):
+        assert {a.item_id for a in await mass.music.albums.library_items()} == {
+            db_curated.item_id,
+            db_alternative.item_id,
+        }
+    with patch.object(mass.music.albums, "_ensure_provider_filter", return_value=[FS_INSTANCE]):
+        assert [a.item_id for a in await mass.music.albums.library_items()] == [db_curated.item_id]
+    assert [a.item_id for a in await mass.music.albums.library_items(search="Talk Talk")] == [
+        db_curated.item_id
+    ]
 
     # Incidental cached album (in_library=False) WAS cleaned up
     with pytest.raises(MediaNotFoundError):
@@ -199,7 +236,7 @@ async def test_removing_provider_keeps_curated_albums_greyed_out(mass: MusicAssi
     await mass.music.albums.remove_item_from_library(curated_id)
     with pytest.raises(MediaNotFoundError):
         await mass.music.albums.get_library_item(curated_id)
-    assert await mass.music.albums.library_count() == 0
+    assert await mass.music.albums.library_count() == 1
 
 
 async def test_refresh_item_rejects_wrong_artist_substitutions(mass: MusicAssistant) -> None:

@@ -400,6 +400,7 @@ class AlbumsController(MediaControllerBase[Album]):
                 extra_query_params=extra_query_params,
                 extra_join_parts=extra_join_parts,
                 in_library_only=True,
+                include_retained=provider is None,
                 summary=summary,
                 reachable_via=reachable_via,
                 random_seed=random_seed,
