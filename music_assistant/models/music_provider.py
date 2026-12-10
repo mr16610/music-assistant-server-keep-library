@@ -1722,6 +1722,14 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                             await controller.remove_item_from_library(db_id)
                         else:
                             if not remaining_providers_in_library:
+                                if media_type == MediaType.ALBUM and any(
+                                    mapping.provider_instance == self.instance_id
+                                    and mapping.in_library
+                                    for mapping in library_item.provider_mappings
+                                ):
+                                    # A successful sync detected an individual unsave. This is
+                                    # independent of the retention choice on source removal.
+                                    await controller.clear_library_retention(db_id)
                                 # the likes came from the sources that no longer hold the
                                 # item; a dislike is the user's own and survives
                                 await self.mass.music.favorites.clear_likes(media_type, db_id)

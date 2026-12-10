@@ -4018,6 +4018,14 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
 
     @final
+    async def clear_library_retention(self, db_id: int) -> None:
+        """Clear local retention after the item is explicitly unsaved at its last source."""
+        await self.mass.music.database.delete(
+            DB_TABLE_LIBRARY_RETENTION,
+            {"media_type": self.media_type.value, "item_id": db_id},
+        )
+
+    @final
     async def is_retained(self, db_id: int) -> bool:
         """
         Return whether a library item must survive losing its last provider mapping.

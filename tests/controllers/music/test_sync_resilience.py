@@ -168,7 +168,13 @@ async def test_failed_item_is_protected_without_holding_back_deletions() -> None
     assert sorted(mass.cache.set.await_args.kwargs["data"]) == [1, 2, 3]
 
 
-async def test_deletions_run_on_a_clean_sync() -> None:
+@pytest.mark.parametrize(
+    ("saved_on_provider", "saved_elsewhere", "clears_retention"),
+    [(True, False, True), (True, True, False), (False, False, False)],
+)
+async def test_deletions_run_on_a_clean_sync(
+    saved_on_provider: bool, saved_elsewhere: bool, clears_retention: bool
+) -> None:
     """A sync without failures still processes items that are gone from the provider."""
     mass = _build_mass(prev_library_ids=[1, 2, 3, 99])
     provider = _build_provider(mass)
@@ -177,8 +183,9 @@ async def test_deletions_run_on_a_clean_sync() -> None:
     library_item = MagicMock()
     mapping = MagicMock()
     mapping.provider_instance = provider.instance_id
-    mapping.in_library = True
-    library_item.provider_mappings = [mapping]
+    mapping.in_library = saved_on_provider
+    other_mapping = MagicMock(provider_instance="other", in_library=saved_elsewhere)
+    library_item.provider_mappings = [mapping, other_mapping]
     library_item.favorite = False
     controller.get_library_item = AsyncMock(return_value=library_item)
 
@@ -188,6 +195,10 @@ async def test_deletions_run_on_a_clean_sync() -> None:
     controller.get_library_item.assert_awaited_once_with(99)
     controller.set_provider_mappings.assert_awaited_once()
     assert mapping.in_library is False
+    if clears_retention:
+        controller.clear_library_retention.assert_awaited_once_with(99)
+    else:
+        controller.clear_library_retention.assert_not_awaited()
 
 
 async def test_library_generator_error_still_propagates() -> None:
