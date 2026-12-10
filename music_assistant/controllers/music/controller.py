@@ -558,6 +558,12 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
     async def on_provider_loaded(self, provider: MusicProvider) -> None:
         """Handle logic when a provider is loaded."""
         await self.schedule_provider_sync(provider.instance_id)
+        if provider.domain == "tidal":
+            self.mass.create_task(
+                self.albums.restore_tidal_matches(provider),
+                task_id=f"restore_album_matches_{provider.instance_id}",
+                task_name="restore_tidal_album_matches",
+            )
 
     async def on_provider_unload(self, provider: MusicProvider) -> None:
         """
@@ -566,6 +572,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         Sync tasks are unscheduled by MusicAssistant.unload_provider itself, which also
         decides whether their persisted state is kept (reload) or cleared (removal).
         """
+        if provider.domain == "tidal":
+            self.mass.cancel_task(f"restore_album_matches_{provider.instance_id}")
 
     async def check_provider_account(self, provider: MusicProvider) -> None:
         """

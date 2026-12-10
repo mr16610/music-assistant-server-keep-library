@@ -46,6 +46,7 @@ from music_assistant.constants import (
     DB_TABLE_ALBUM_ARTISTS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
+    DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_RELINK_OPERATIONS,
     DB_TABLE_RELINK_REJECTIONS,
 )
@@ -86,6 +87,7 @@ from music_assistant.helpers.external_ids import (
 )
 from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.logging import log_once
+from music_assistant.helpers.provider_access import music_sources_access
 from music_assistant.helpers.uri import parse_uri, share_url_provider
 from music_assistant.models.music_provider import (
     PROVIDER_FETCH_ERRORS,
@@ -134,6 +136,7 @@ _TRACK_DURATION_TOLERANCE = 8
 # how many of a release group's official editions are looked up on the music providers,
 # likeliest first: each one costs a MusicBrainz release lookup and a barcode fan-out
 _MAX_EDITION_LOOKUPS = 3
+_RESTORE_MATCH_BATCH_SIZE = 25
 
 
 @dataclass
@@ -927,6 +930,62 @@ class AlbumsController(MediaControllerBase[Album]):
                 else:
                     await self.add_provider_mappings(db_album.item_id, match)
                 cur_provider_domains.add(provider.domain)
+
+    async def restore_tidal_matches(self, provider: MusicProvider) -> None:
+        """
+        Look for Tidal copies of library albums previously relinked to Spotify.
+
+        :param provider: The Tidal instance that has just loaded.
+        """
+        if (
+            not provider.is_streaming_provider
+            or ProviderFeature.SEARCH not in provider.supported_features
+        ):
+            return
+        await provider.initialized.wait()
+        access = music_sources_access(self.mass)
+        if provider.instance_id not in access:
+            return
+        # A match must not make an album from a more private source visible to a new audience.
+        compatible_sources = [
+            instance_id
+            for instance_id, record in access.items()
+            if record == access[provider.instance_id]
+        ]
+        last_id = 0
+        while True:
+            rows = await self.mass.music.database.get_rows_from_query(
+                f"SELECT DISTINCT op.item_id FROM {DB_TABLE_RELINK_OPERATIONS} op "
+                f"JOIN {DB_TABLE_PROVIDER_MAPPINGS} sp ON sp.media_type = op.media_type "
+                "AND sp.item_id = op.item_id AND sp.provider_instance = op.provider_instance "
+                "AND sp.provider_item_id = op.provider_item_id "
+                "WHERE op.media_type = 'album' AND op.undone = 0 "
+                "AND op.provider_domain = 'spotify' AND sp.available = 1 "
+                "AND sp.provider_instance IN :compatible_sources AND op.item_id > :last_id "
+                f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} td "
+                "WHERE td.media_type = 'album' AND td.item_id = op.item_id "
+                "AND td.provider_instance = :tidal_instance) ORDER BY op.item_id",
+                {
+                    "compatible_sources": compatible_sources,
+                    "last_id": last_id,
+                    "tidal_instance": provider.instance_id,
+                },
+                limit=_RESTORE_MATCH_BATCH_SIZE,
+            )
+            if not rows:
+                return
+            for row in rows:
+                if not provider.available or provider.unloading:
+                    return
+                last_id = row["item_id"]
+                try:
+                    await self._restore_tidal_album(last_id, provider, compatible_sources)
+                except MediaNotFoundError:
+                    continue
+                except PROVIDER_FETCH_ERRORS as err:
+                    # A provider failure is not evidence that these releases are absent.
+                    self.logger.debug("Tidal album restoration paused: %s", type(err).__name__)
+                    return
 
     async def match_candidates(
         self, db_id: str | int, include_rejected: bool = False
@@ -2000,6 +2059,56 @@ class AlbumsController(MediaControllerBase[Album]):
         )
         return {(row["provider_instance"], row["provider_item_id"]) for row in rows}
 
+    async def _restore_tidal_album(
+        self, db_id: int, provider: MusicProvider, compatible_sources: list[str]
+    ) -> None:
+        """Attach a single verified Tidal release to an already relinked album."""
+        album = await self.get_library_item(db_id)
+        if not album.artists:
+            return
+        # Tidal's catalog IDs carry across accounts, including a re-added instance.
+        rejected = {
+            (provider.instance_id, item_id)
+            for instance_id, item_id in await self._get_rejected_candidates(db_id)
+            if instance_id == "tidal" or instance_id.startswith("tidal--")
+        }
+        matches = await self._match_provider(
+            album, provider, True, _BaseTracksMemo(), rejected=rejected
+        )
+        copies = {
+            mapping
+            for mapping in matches
+            if mapping.available and mapping.provider_instance == provider.instance_id
+        }
+        if len(copies) != 1 or provider.unloading or not provider.available:
+            return
+        (copy,) = copies
+        album = await self.get_library_item(db_id)
+        if any(
+            mapping.provider_instance == provider.instance_id for mapping in album.provider_mappings
+        ):
+            return
+        if not any(
+            mapping.provider_domain == "spotify"
+            and mapping.available
+            and mapping.provider_instance in compatible_sources
+            for mapping in album.provider_mappings
+        ):
+            return
+        added = await self.add_unclaimed_provider_mappings(
+            db_id, [replace(copy, in_library=False)], include_siblings=False
+        )
+        if added:
+            await self._save_relink_operation(
+                db_id,
+                provider.domain,
+                provider.instance_id,
+                copy.item_id,
+                added,
+                evidence="source_returned",
+            )
+            await invalidate_listings(self.mass, album)
+
     async def _commit_relink_match(self, db_id: int, prov_album: Album, evidence: str) -> Album:
         """Record a relink operation and attach the provider album's mappings without overwrite."""
         mappings = [
@@ -2032,6 +2141,22 @@ class AlbumsController(MediaControllerBase[Album]):
     ) -> None:
         """Persist a relink operation row and add the mappings to the library album."""
         await self.retain_item(db_id, source="relinked")
+        await self._save_relink_operation(
+            db_id, provider_domain, provider_instance, provider_item_id, mappings, evidence=evidence
+        )
+        await self.add_provider_mappings(db_id, mappings)
+
+    async def _save_relink_operation(
+        self,
+        db_id: int,
+        provider_domain: str,
+        provider_instance: str,
+        provider_item_id: str,
+        mappings: list[ProviderMapping],
+        *,
+        evidence: str,
+    ) -> None:
+        """Store the source mappings for a relink operation."""
         added_payload = [
             {
                 "provider_domain": pm.provider_domain,
@@ -2053,7 +2178,6 @@ class AlbumsController(MediaControllerBase[Album]):
                 "undone": 0,
             },
         )
-        await self.add_provider_mappings(db_id, mappings)
 
     async def _resolve_external_id(
         self, external_id: str, external_id_type: ExternalID

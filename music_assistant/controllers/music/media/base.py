@@ -1646,7 +1646,11 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
     @final
     async def add_unclaimed_provider_mappings(
-        self, item_id: str | int, provider_mappings: Iterable[ProviderMapping]
+        self,
+        item_id: str | int,
+        provider_mappings: Iterable[ProviderMapping],
+        *,
+        include_siblings: bool = True,
     ) -> list[ProviderMapping]:
         """
         Add provider mappings to a library item, leaving out those another library item holds.
@@ -1656,10 +1660,14 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
         :param item_id: The library item ID to add mappings to.
         :param provider_mappings: The provider mappings to add.
+        :param include_siblings: Also link other accounts of the same streaming provider.
         :return: The mappings that were added, none of which belonged to another library item.
         """
         return await self._add_provider_mappings(
-            int(item_id), provider_mappings, merge_conflicts=False
+            int(item_id),
+            provider_mappings,
+            merge_conflicts=False,
+            include_siblings=include_siblings,
         )
 
     @final
@@ -4537,7 +4545,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         return source_item, merged_item
 
     async def _add_provider_mappings(
-        self, db_id: int, provider_mappings: Iterable[ProviderMapping], merge_conflicts: bool
+        self,
+        db_id: int,
+        provider_mappings: Iterable[ProviderMapping],
+        merge_conflicts: bool,
+        *,
+        include_siblings: bool = True,
     ) -> list[ProviderMapping]:
         """
         Add provider mappings to a library item and return the ones that were added.
@@ -4549,6 +4562,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param provider_mappings: The provider mappings to add.
         :param merge_conflicts: Whether a mapping another library item holds merges that
             item into this one; otherwise such a mapping is left out.
+        :param include_siblings: Also link other accounts of the same streaming provider.
         """
         mappings = list(dict.fromkeys(provider_mappings))
         if not mappings:
@@ -4559,9 +4573,10 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             library_item = await self.get_library_item(db_id)
             # the copies for sibling provider instances pass the ownership check as well;
             # a copy another item holds merges that item or drops the group, never moves it
-            mappings += sibling_instance_mappings(
-                self.mass, mappings, library_item.provider_mappings
-            )
+            if include_siblings:
+                mappings += sibling_instance_mappings(
+                    self.mass, mappings, library_item.provider_mappings
+                )
             for mapping in list(mappings):
                 if mapping not in mappings:
                     continue  # dropped along with its group

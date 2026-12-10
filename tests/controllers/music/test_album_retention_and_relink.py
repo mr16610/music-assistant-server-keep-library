@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
+from music_assistant_models.access import ProviderAccess
 from music_assistant_models.enums import (
     ExternalID,
     ImageType,
     MediaType,
     ProviderFeature,
+    ProviderSharing,
     ProviderType,
 )
 from music_assistant_models.errors import MediaNotFoundError
@@ -464,6 +467,106 @@ async def test_reconcile_greyed_out_album_propose_confirm_undo_and_retry(
         assert {(pm.provider_instance, pm.item_id) for pm in rematched.provider_mappings} == {
             (APPLE_INSTANCE, "am-ds-1988")
         }
+
+
+@pytest.mark.parametrize(
+    "case", ["match", "wrong_artist", "ambiguous", "claimed", "rejected", "private"]
+)
+async def test_readded_tidal_safely_links_spotify_relinked_albums(
+    mass: MusicAssistant, case: str
+) -> None:
+    """Loading Tidal can add a second source without moving or replacing either album."""
+    for domain, instance in (("tidal", TIDAL_INSTANCE), ("spotify", SPOTIFY_INSTANCE)):
+        access = (
+            ProviderAccess(owner="owner", sharing=ProviderSharing.PRIVATE)
+            if case == "private" and domain == "spotify"
+            else ProviderAccess(sharing=ProviderSharing.EVERYONE)
+        )
+        mass.config.set(
+            f"{CONF_PROVIDERS}/{instance}",
+            {"domain": domain, "type": ProviderType.MUSIC.value, "access": access.to_dict()},
+        )
+    saved = await mass.music.albums.add_item_to_library(
+        _make_album("spotify-release", SPOTIFY_INSTANCE, "spotify", "The Wall", "Pink Floyd")
+    )
+    await mass.music.albums._record_relink_mappings(
+        int(saved.item_id),
+        "spotify",
+        SPOTIFY_INSTANCE,
+        "spotify-release",
+        list(saved.provider_mappings),
+        evidence="user_confirmed",
+    )
+    saved_on_spotify = saved.provider_mappings
+    unrelated = await mass.music.albums.add_item_to_library(
+        _make_album("unrelated", SPOTIFY_INSTANCE, "spotify", "Other title", "Other Artist")
+    )
+    claimed = None
+    if case == "claimed":
+        claimed = await mass.music.albums.add_item_to_library(
+            _make_album("tidal-release", TIDAL_INSTANCE, "tidal", "Another edition", "Pink Floyd")
+        )
+    if case == "rejected":
+        await mass.music.albums.reject_match_candidate(
+            saved.item_id, "tidal--removed", "tidal-release"
+        )
+    release = _make_album(
+        "tidal-release",
+        TIDAL_INSTANCE,
+        "tidal",
+        "The Wall",
+        "Other Artist" if case == "wrong_artist" else "Pink Floyd",
+    )
+    releases = [release]
+    if case == "ambiguous":
+        releases.append(
+            _make_album("second-release", TIDAL_INSTANCE, "tidal", "The Wall", "Pink Floyd")
+        )
+    tidal = _make_fake_streaming_provider(TIDAL_INSTANCE, "tidal", "Tidal", releases)
+    tidal.initialized = asyncio.Event()
+    tidal.unloading = False
+
+    with (
+        patch.object(mass.music, "schedule_provider_sync", new_callable=AsyncMock),
+        patch.object(
+            mass,
+            "get_provider",
+            side_effect=lambda name, **_: tidal if name == TIDAL_INSTANCE else None,
+        ),
+    ):
+        await mass.music.on_provider_loaded(tidal)
+        task = mass.get_task(f"restore_album_matches_{TIDAL_INSTANCE}")
+        assert task is not None
+        assert tidal.search.await_count == 0
+        tidal.initialized.set()
+        await task
+        await mass.music.albums.restore_tidal_matches(tidal)
+
+    restored = await mass.music.albums.get_library_item(saved.item_id)
+    assert restored.name == saved.name
+    assert (
+        await mass.music.albums.get_library_item(unrelated.item_id)
+    ).provider_mappings == unrelated.provider_mappings
+    history = await mass.music.albums.relink_history(saved.item_id)
+    if case == "match":
+        assert {mapping.provider_instance for mapping in restored.provider_mappings} == {
+            SPOTIFY_INSTANCE,
+            TIDAL_INSTANCE,
+        }
+        assert not next(
+            mapping for mapping in restored.provider_mappings if mapping.provider_domain == "tidal"
+        ).in_library
+        assert len(history) == 2
+        assert history[0]["evidence"] == "source_returned"
+        await mass.music.albums.undo_match(saved.item_id, history[0]["id"])
+        restored = await mass.music.albums.get_library_item(saved.item_id)
+    else:
+        assert len(history) == 1
+    assert restored.provider_mappings == saved_on_spotify
+    if claimed:
+        assert (
+            await mass.music.albums.get_library_item(claimed.item_id)
+        ).provider_mappings == claimed.provider_mappings
 
 
 async def test_migration_seeds_only_in_library_and_favorited_albums(mass: MusicAssistant) -> None:
