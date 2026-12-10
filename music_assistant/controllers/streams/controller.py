@@ -33,6 +33,7 @@ from music_assistant_models.enums import (
     MediaType,
     PlaybackState,
     PlayerFeature,
+    ProviderFeature,
     ProviderType,
     RepeatMode,
     VolumeNormalizationMode,
@@ -93,6 +94,7 @@ from music_assistant.controllers.streams.constants import (
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     CONF_BUFFER_SIZE,
     CONF_BUFFER_SIZE_DEFAULT,
+    CONF_PREFERRED_MUSIC_SERVICE,
     CONF_SMART_FADES_LOG_LEVEL,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
@@ -105,6 +107,7 @@ from music_assistant.controllers.streams.constants import (
     LOST_STREAM_GRACE,
     LOST_STREAM_POLL_SETTLE,
     OUTCOME_ONLY_NORMALIZATION_MODES,
+    PREFERRED_MUSIC_SERVICE_NONE,
     STREAM_HEAD_START,
     BufferSize,
     PacingProfile,
@@ -732,6 +735,13 @@ class StreamsController(CoreController):
                 type=ConfigEntryType.STRING,
                 default_value=UpgradeQuality.OFF,
                 options=[ConfigValueOption(quality.value) for quality in UpgradeQuality],
+                category="source_selection",
+            ),
+            ConfigEntry(
+                key=CONF_PREFERRED_MUSIC_SERVICE,
+                type=ConfigEntryType.STRING,
+                default_value=PREFERRED_MUSIC_SERVICE_NONE,
+                options=self._preferred_music_service_options(),
                 category="source_selection",
             ),
             ConfigEntry(
@@ -4922,6 +4932,40 @@ class StreamsController(CoreController):
             async with asyncio.timeout(SOURCE_LENGTH_WAIT):
                 while not (opening.done() or source_length_is_known(queue_item)):
                     await asyncio.sleep(0.02)
+
+    def _preferred_music_service_options(self) -> list[ConfigValueOption]:
+        """
+        Return the choices of the preferred music service setting.
+
+        No preference, then each streaming service a loaded music source can search, by name.
+        A saved service stays a choice while none of its sources is loaded, so removing and
+        adding the source again keeps the preference.
+        """
+        domains = {
+            provider.domain
+            for provider in self.mass.providers
+            if isinstance(provider, MusicProvider)
+            and provider.is_streaming_provider
+            and ProviderFeature.SEARCH in provider.supported_features
+        }
+        stored_config = getattr(self, "config", None)
+        stored = stored_config.get_value(CONF_PREFERRED_MUSIC_SERVICE) if stored_config else None
+        if isinstance(stored, str) and stored and stored != PREFERRED_MUSIC_SERVICE_NONE:
+            domains.add(stored)
+
+        def service_name(domain: str) -> str:
+            try:
+                return self.mass.get_provider_manifest(domain).name
+            except KeyError:
+                return domain
+
+        return [
+            ConfigValueOption(PREFERRED_MUSIC_SERVICE_NONE),
+            *(
+                ConfigValueOption(domain, title=service_name(domain))
+                for domain in sorted(domains, key=lambda domain: service_name(domain).lower())
+            ),
+        ]
 
     @staticmethod
     def _set_required(

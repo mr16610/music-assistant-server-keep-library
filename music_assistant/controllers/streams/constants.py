@@ -314,6 +314,9 @@ CONF_ALLOW_CROSSFADE_SAME_ALBUM: Final[str] = "allow_crossfade_same_album"
 CONF_SMART_FADES_LOG_LEVEL: Final[str] = "smart_fades_log_level"
 CONF_STREAM_SOURCE_MODE: Final[str] = "stream_source_mode"
 CONF_UPGRADE_BELOW_QUALITY: Final[str] = "upgrade_below_quality"
+CONF_PREFERRED_MUSIC_SERVICE: Final[str] = "preferred_music_service"
+# the preferred music service setting's value when no service is preferred
+PREFERRED_MUSIC_SERVICE_NONE: Final[str] = "none"
 
 # Shortest declared tail overlap (voice over) worth mixing; below this the boundary
 # is a plain cut.

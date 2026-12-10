@@ -37,6 +37,13 @@
         "hires": "Hi-res"
       }
     },
+    "preferred_music_service": {
+      "label": "Preferred music service",
+      "description": "Play from this streaming service whenever it has the track or album, even when another source has a better copy. A copy pinned by where you started playing, your local sources when the setting above prefers them, and your own accounts before shared ones still come first. An album plays from this service when it has every track of it. Copies of equal standing then go by quality as usual, and the upgrade setting above still applies.",
+      "options": {
+        "none": "No preference"
+      }
+    },
     "smart_fades_log_level": {
       "label": "Smart Fades log level",
       "description": "Log level for the Smart Fades mixer and analyzer.",

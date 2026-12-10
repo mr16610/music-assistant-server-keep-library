@@ -1319,6 +1319,7 @@ class MediaResolver:
         listed = [
             ContainerListing(
                 instance_id=instance_id,
+                domain=providers[instance_id].domain,
                 is_streaming=providers[instance_id].is_streaming_provider,
                 copies=[copy for _, copy in served.values()],
                 complete=all(

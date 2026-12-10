@@ -13,13 +13,15 @@ from __future__ import annotations
 import random
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ContentType, ProviderFeature
 from music_assistant_models.helpers import get_global_cache_value, set_global_cache_values
 from music_assistant_models.media_items import AudioFormat, ProviderMapping
 
 from music_assistant.controllers.streams.constants import (
+    CONF_PREFERRED_MUSIC_SERVICE,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
 )
@@ -37,6 +39,8 @@ from music_assistant.controllers.streams.stream_sources import (
     read_stream_source_policy,
     select_container_source,
 )
+from music_assistant.mass import MusicAssistant as MusicAssistantClass
+from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
     from music_assistant.controllers.streams.controller import StreamsController
@@ -57,6 +61,7 @@ ITEM_ID = "1"
 PREFER_LOCAL = StreamSourcePolicy(mode=StreamSourceMode.PREFER_LOCAL)
 PER_TRACK = StreamSourcePolicy(mode=StreamSourceMode.BEST_QUALITY_PER_TRACK)
 UPGRADE_LOSSLESS = StreamSourcePolicy(upgrade_below=QualityTier.LOSSLESS)
+PREFER_TIDAL = StreamSourcePolicy(preferred_service="tidal")
 
 
 def _format(
@@ -113,7 +118,10 @@ def _candidate(
     """
     return SourceCandidate(
         mapping=mapping or _mapping(instance, **mapping_kwargs),
-        provider=cast("Provider", SimpleNamespace(instance_id=instance)),
+        provider=cast(
+            "Provider",
+            SimpleNamespace(instance_id=instance, domain=instance.split("--", maxsplit=1)[0]),
+        ),
         is_streaming=is_streaming,
     )
 
@@ -143,6 +151,7 @@ def _listing(
     """
     return ContainerListing(
         instance_id=instance,
+        domain=instance.split("--", maxsplit=1)[0],
         is_streaming=is_streaming,
         copies=[
             _mapping(instance, item_id=str(number), audio_format=audio_format)
@@ -633,7 +642,9 @@ def test_no_container_source_when_every_track_is_ranked_on_its_own() -> None:
 def test_no_container_source_without_a_listed_copy() -> None:
     """An instance that serves none of the album's tracks is no source of it."""
     assert select_container_source([]) is None
-    empty = ContainerListing(instance_id=TIDAL, is_streaming=True, copies=[], complete=True)
+    empty = ContainerListing(
+        instance_id=TIDAL, domain="tidal", is_streaming=True, copies=[], complete=True
+    )
     assert select_container_source([empty, _listing(SPOTIFY, MP3, complete=False)]) == SPOTIFY
 
 
@@ -750,3 +761,206 @@ async def test_the_upgrade_setting_offers_every_quality_and_defaults_to_off(
         streams_controller.domain, {CONF_UPGRADE_BELOW_QUALITY: "lossless"}
     )
     assert read_stream_source_policy(mass) == UPGRADE_LOSSLESS
+
+
+@pytest.mark.parametrize(
+    ("candidates", "options", "expected", "reason"),
+    [
+        (
+            [_candidate(SPOTIFY, audio_format=HIRES), _candidate(TIDAL, audio_format=MP3)],
+            {"policy": PREFER_TIDAL},
+            [f"{TIDAL}/1", f"{SPOTIFY}/1"],
+            "preferred service",
+        ),
+        (
+            [_candidate(SPOTIFY), _candidate(TIDAL)],
+            {},
+            [f"{SPOTIFY}/1", f"{TIDAL}/1"],
+            "tie-break",
+        ),
+        (
+            [_candidate(SPOTIFY), _candidate(TIDAL)],
+            {"policy": PREFER_TIDAL},
+            [f"{TIDAL}/1", f"{SPOTIFY}/1"],
+            "preferred service",
+        ),
+        (
+            [_candidate(SPOTIFY), _candidate(TIDAL, audio_format=HIRES)],
+            {"pinned": (SPOTIFY, ITEM_ID), "policy": PREFER_TIDAL},
+            [f"{SPOTIFY}/1", f"{TIDAL}/1"],
+            "pinned",
+        ),
+        (
+            [_candidate(SPOTIFY), _candidate(TIDAL)],
+            {"preferred": [SPOTIFY], "policy": PREFER_TIDAL},
+            [f"{SPOTIFY}/1", f"{TIDAL}/1"],
+            "own account",
+        ),
+        (
+            [_candidate(LOCAL, is_streaming=False, audio_format=MP3), _candidate(TIDAL)],
+            {
+                "policy": StreamSourcePolicy(
+                    mode=StreamSourceMode.PREFER_LOCAL, preferred_service="tidal"
+                )
+            },
+            [f"{LOCAL}/1", f"{TIDAL}/1"],
+            "local source",
+        ),
+        (
+            [_candidate(TIDAL, audio_format=MP3), _candidate(OTHER_TIDAL, audio_format=HIRES)],
+            {"policy": PREFER_TIDAL},
+            [f"{OTHER_TIDAL}/1", f"{TIDAL}/1"],
+            "hi-res 96/24",
+        ),
+        (
+            [_candidate(SPOTIFY), _candidate(TIDAL, audio_format=MP3)],
+            {
+                "policy": StreamSourcePolicy(
+                    upgrade_below=QualityTier.LOSSLESS, preferred_service="tidal"
+                )
+            },
+            [f"{SPOTIFY}/1", f"{TIDAL}/1"],
+            "upgrade: lossless 44.1/16 over lossy 320 kbps",
+        ),
+    ],
+    ids=[
+        "the preferred service goes before a better copy",
+        "without a preference equal copies fall to the instance id",
+        "the preferred service wins a tie",
+        "a pinned copy still comes first",
+        "the own account still comes before the preferred service",
+        "local sources still come first when preferring local",
+        "quality decides between accounts of the preferred service",
+        "a preferred copy below the upgrade quality gives way",
+    ],
+)
+def test_preferred_service_ranks_tracks(
+    candidates: list[SourceCandidate],
+    options: dict[str, Any],
+    expected: list[str],
+    reason: str,
+) -> None:
+    """The preferred music service goes before quality, below the pin, local and own account."""
+    ranked = rank_stream_sources(candidates, **options)
+
+    assert _ids(ranked) == expected
+    assert ranked[0].reason == reason
+
+
+def test_preferred_service_ranks_a_track_s_own_mappings() -> None:
+    """Ranking an item's own mappings also puts the preferred service first."""
+    spotify = _mapping(SPOTIFY, audio_format=HIRES)
+    tidal = _mapping(TIDAL, audio_format=MP3)
+
+    assert rank_provider_mappings([spotify, tidal]) == [spotify, tidal]
+    assert rank_provider_mappings([spotify, tidal], policy=PREFER_TIDAL) == [tidal, spotify]
+
+
+@pytest.mark.parametrize(
+    ("listed", "options", "expected"),
+    [
+        ([_listing(SPOTIFY), _listing(TIDAL)], {}, SPOTIFY),
+        ([_listing(SPOTIFY), _listing(TIDAL)], {"policy": PREFER_TIDAL}, TIDAL),
+        ([_listing(SPOTIFY, HIRES), _listing(TIDAL, MP3)], {"policy": PREFER_TIDAL}, TIDAL),
+        (
+            [_listing(SPOTIFY), _listing(TIDAL, HIRES, complete=False)],
+            {"policy": PREFER_TIDAL},
+            SPOTIFY,
+        ),
+        (
+            [_listing(SPOTIFY), _listing(TIDAL)],
+            {"preferred": [SPOTIFY], "policy": PREFER_TIDAL},
+            SPOTIFY,
+        ),
+    ],
+    ids=[
+        "without a preference equal albums fall to the instance id",
+        "the preferred service wins a tie",
+        "the preferred service goes before a better album",
+        "an album the preferred service lists only partly plays elsewhere",
+        "the own account still comes first",
+    ],
+)
+def test_preferred_service_chooses_the_album_source(
+    listed: list[ContainerListing], options: dict[str, Any], expected: str
+) -> None:
+    """An album plays from the preferred service when it lists every track."""
+    assert select_container_source(listed, **options) == expected
+    assert select_container_source(list(reversed(listed)), **options) == expected
+
+
+@pytest.mark.parametrize(
+    ("stored", "preferred_service"),
+    [
+        ({CONF_PREFERRED_MUSIC_SERVICE: "tidal"}, "tidal"),
+        ({CONF_PREFERRED_MUSIC_SERVICE: "none"}, None),
+        ({CONF_PREFERRED_MUSIC_SERVICE: ""}, None),
+        ({}, None),
+    ],
+    ids=["tidal", "no preference", "empty", "missing"],
+)
+def test_read_preferred_service(stored: dict[str, str], preferred_service: str | None) -> None:
+    """A saved service is read as its domain, no preference or none saved as no preference."""
+    streams = SimpleNamespace(
+        get_config_value=lambda key, default=None, **_kwargs: stored.get(key, default)
+    )
+    mass = cast("MusicAssistant", SimpleNamespace(streams=streams))
+
+    assert read_stream_source_policy(mass).preferred_service == preferred_service
+
+
+def _music_source(domain: str, *, streaming: bool = True, search: bool = True) -> MagicMock:
+    source = MagicMock(spec=MusicProvider)
+    source.domain = domain
+    source.is_streaming_provider = streaming
+    source.supported_features = {ProviderFeature.SEARCH} if search else set()
+    return source
+
+
+async def test_the_preferred_service_setting_offers_the_loaded_streaming_services(
+    streams_controller: StreamsController,
+) -> None:
+    """No preference, then each searchable streaming service by name, a saved one kept."""
+    mass = streams_controller.mass
+    names = {"spotify": "Spotify", "tidal": "Tidal", "qobuz": "Qobuz"}
+    sources = [
+        _music_source("tidal"),
+        _music_source("spotify"),
+        _music_source("spotify"),
+        _music_source("filesystem_local", streaming=False),
+        _music_source("ambient_sounds", search=False),
+    ]
+
+    async def entry_options() -> list[tuple[Any, str | None]]:
+        entry = next(
+            entry
+            for entry in await streams_controller.get_config_entries()
+            if entry.key == CONF_PREFERRED_MUSIC_SERVICE
+        )
+        assert entry.category == "source_selection"
+        assert entry.default_value == "none"
+        return [(option.value, option.title) for option in entry.options]
+
+    with (
+        patch.object(
+            MusicAssistantClass, "providers", new_callable=PropertyMock, return_value=sources
+        ),
+        patch.object(
+            mass,
+            "get_provider_manifest",
+            side_effect=lambda domain: SimpleNamespace(name=names[domain]),
+        ),
+    ):
+        assert await entry_options() == [
+            ("none", None),
+            ("spotify", "Spotify"),
+            ("tidal", "Tidal"),
+        ]
+        streams_controller.config = await mass.config.get_core_config(streams_controller.domain)
+        assert read_stream_source_policy(mass).preferred_service is None
+        await mass.config.save_core_config(
+            streams_controller.domain, {CONF_PREFERRED_MUSIC_SERVICE: "qobuz"}
+        )
+        assert read_stream_source_policy(mass).preferred_service == "qobuz"
+        # a saved service stays a choice while none of its sources is loaded
+        assert ("qobuz", "Qobuz") in await entry_options()

@@ -220,11 +220,12 @@ A library track often has several copies: a local file, the same track on one or
 1. **The pin**: the copy the queue item's listing had for it (`QueueItem.origin`, see the player queues README) comes first, except in the `best_quality_per_track` mode. Audiobooks and podcast episodes keep their pin in every mode, so their progress stays on the account they were started from.
 2. **Local first**: in the `prefer_local` mode, a non-streaming source (files, Plex, Subsonic, ...) before a streaming service.
 3. **Own accounts**: the playback user's own music sources before shared ones.
-4. **Quality**: the quality tier (unknown, low and high bit rate lossy, lossless, hi-res), then the mapping's quality score, which carries a small bonus for local and in-library copies.
-5. **Mapped instance**: the instance a copy is mapped on before another account standing in for it.
-6. **Ids**: the instance id, then the item id, so equal copies are tried in the same order at every selection and across restarts.
+4. **Preferred service**: with `preferred_music_service` set to a provider domain (such as `tidal`), every copy on a source of that domain before any other copy, whatever its quality. The setting stores the domain rather than an instance, so it survives removing and adding the source again; its choices are the loaded streaming services that can search, plus the saved one.
+5. **Quality**: the quality tier (unknown, low and high bit rate lossy, lossless, hi-res), then the mapping's quality score, which carries a small bonus for local and in-library copies.
+6. **Mapped instance**: the instance a copy is mapped on before another account standing in for it.
+7. **Ids**: the instance id, then the item id, so equal copies are tried in the same order at every selection and across restarts. Without a preferred service this is what decides between equal copies on two services, so `spotify--…` goes before `tidal--…`.
 
-**Upgrade pass.** With `upgrade_below_quality` set, a first copy known to be below that tier gives way to every copy of a better tier: first the ones that reach the threshold, in the order above, then the others, the closer to the threshold the sooner.
+**Upgrade pass.** With `upgrade_below_quality` set, a first copy known to be below that tier, a copy of the preferred service included, gives way to every copy of a better tier: first the ones that reach the threshold, in the order above, then the others, the closer to the threshold the sooner.
 
 - A copy of unknown format is not taken to be below the threshold, and its format is learned when it streams.
 - It is the only setting that relaxes the pin, local first and the own-account preference; a source the playback user may not use never serves them.
@@ -247,7 +248,7 @@ Accounts set to step in when a closer one is busy are ranked apart and follow al
 
 An account can also be busy outside Music Assistant, playing on a phone or in a car. Right before a source opens, its provider is asked for a device the stream must not take the account from (`MusicProvider.playing_elsewhere`), and told whether another candidate can still play the item. A device it names makes the candidate busy, and the error names that device when nothing else can play. When every candidate is busy, the last try goes to the best one that plays elsewhere rather than to a wait for a held slot: told that nothing else is left, its provider may let the stream take the account over, which starts at once.
 
-Every candidate carries a short reason ("pinned", "own account", "hi-res 96/24", "upgrade: lossless 44.1/16 over lossy 320 kbps", ...), logged at debug level as the stream source order. An album picks its one source at enqueue time with `select_container_source`, which ranks whole listings in a similar way (local first, own accounts, a listing with every track, then quality); see the player queues README.
+Every candidate carries a short reason ("pinned", "own account", "preferred service", "hi-res 96/24", "upgrade: lossless 44.1/16 over lossy 320 kbps", ...), logged at debug level as the stream source order. An album picks its one source at enqueue time with `select_container_source`, which ranks whole listings in a similar way (local first, own accounts, a listing with every track, the preferred service, then quality); see the player queues README.
 
 ## Streaming Pipeline
 

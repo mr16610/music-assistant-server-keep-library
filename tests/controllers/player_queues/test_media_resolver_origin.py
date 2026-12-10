@@ -45,6 +45,7 @@ from music_assistant.controllers.music.media.album_tracks import (
 )
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
 from music_assistant.controllers.streams.constants import (
+    CONF_PREFERRED_MUSIC_SERVICE,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
 )
@@ -227,6 +228,7 @@ def _album_resolver(
     gone: dict[str, str] | None = None,
     mode: StreamSourceMode = StreamSourceMode.BEST_QUALITY,
     upgrade: UpgradeQuality = UpgradeQuality.OFF,
+    preferred_service: str = "none",
 ) -> MediaResolver:
     """
     Build a bare resolver that plays an album the given listing lists.
@@ -236,6 +238,7 @@ def _album_resolver(
     :param gone: The instances that are no longer loaded, with the account answering for each.
     :param mode: The source selection mode of the streams settings.
     :param upgrade: The upgrade quality of the streams settings.
+    :param preferred_service: The preferred music service of the streams settings.
     """
     resolver = _resolver()
     # the album selection setting is not the library tracks only
@@ -246,6 +249,7 @@ def _album_resolver(
         side_effect=lambda key, *_args, **_kwargs: {
             CONF_STREAM_SOURCE_MODE: mode,
             CONF_UPGRADE_BELOW_QUALITY: upgrade,
+            CONF_PREFERRED_MUSIC_SERVICE: preferred_service,
         }[key]
     )
     set_music_source_access(resolver.mass, dict.fromkeys(ALBUM_SOURCES))
@@ -401,6 +405,26 @@ async def test_the_source_selection_mode_decides_the_album_source(
 
     assert [_container(x) for x in resolved] == [ItemMapping.from_item(album)] * 3
     assert [_pin(x) for x in resolved] == pins
+
+
+@pytest.mark.usefixtures("loaded_sources")
+@pytest.mark.parametrize(
+    ("preferred_service", "source"),
+    [("none", TIDAL), ("filesystem_local", FILESYSTEM)],
+    ids=["no preference", "a preferred service"],
+)
+async def test_the_preferred_service_decides_the_album_source(
+    preferred_service: str, source: str
+) -> None:
+    """A preferred service plays the album over a better copy elsewhere; here the files' domain."""
+    resolver = _album_resolver(
+        _two_sources_and_a_bonus(), local={FILESYSTEM}, preferred_service=preferred_service
+    )
+
+    with _sources():
+        resolved = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert [_pin(x)[0] for x in resolved] == [source, source, QOBUZ]
 
 
 def _entry(instance: str, position: int, audio_format: AudioFormat) -> Track:

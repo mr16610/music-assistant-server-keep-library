@@ -23,6 +23,7 @@ from music_assistant.controllers.music.controller import MusicController
 from music_assistant.controllers.music.media.albums import AlbumsController
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
 from music_assistant.controllers.streams.constants import (
+    CONF_PREFERRED_MUSIC_SERVICE,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
 )
@@ -91,6 +92,7 @@ async def resolver_fixture(music_mass: MusicAssistant) -> AsyncGenerator[MediaRe
         side_effect=lambda key, **_kwargs: {
             CONF_STREAM_SOURCE_MODE: StreamSourceMode.BEST_QUALITY,
             CONF_UPGRADE_BELOW_QUALITY: UpgradeQuality.OFF,
+            CONF_PREFERRED_MUSIC_SERVICE: "none",
         }[key]
     )
     yield resolver

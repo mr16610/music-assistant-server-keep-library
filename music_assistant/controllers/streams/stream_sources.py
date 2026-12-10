@@ -22,8 +22,10 @@ from music_assistant_models.enums import ContentType
 from music_assistant_models.helpers import get_global_cache_value
 
 from music_assistant.controllers.streams.constants import (
+    CONF_PREFERRED_MUSIC_SERVICE,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
+    PREFERRED_MUSIC_SERVICE_NONE,
 )
 
 if TYPE_CHECKING:
@@ -73,6 +75,8 @@ class StreamSourcePolicy:
     # a chosen copy below this tier gives way to a better one, even a pinned or local copy;
     # None upgrades nothing
     upgrade_below: QualityTier | None = None
+    # the provider domain whose copies go before better copies elsewhere; None prefers none
+    preferred_service: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +96,8 @@ class ContainerListing:
     """What one provider instance lists of a container, such as an album."""
 
     instance_id: str
+    # the provider domain of the instance, such as tidal
+    domain: str
     # an account of a streaming service, as opposed to a library of its own
     is_streaming: bool
     # the copy the instance serves of each track it lists
@@ -110,20 +116,21 @@ _UPGRADE_TIERS: dict[str, QualityTier] = {
     UpgradeQuality.HIRES: QualityTier.HIRES,
 }
 
-_SortKey = tuple[bool, bool, bool, int, int, bool, str, str]
+_SortKey = tuple[bool, bool, bool, bool, int, int, bool, str, str]
 
 # what each level of the sort key stands for; the quality levels name what decided
 _LEVEL_REASONS: tuple[str | None, ...] = (
     "pinned",
     "local source",
     "own account",
+    "preferred service",
     None,
     None,
     "mapped instance",
     "tie-break",
     "tie-break",
 )
-_SCORE_LEVEL = 4
+_SCORE_LEVEL = 5
 
 
 def quality_tier(audio_format: AudioFormat) -> QualityTier:
@@ -188,7 +195,7 @@ def rank_stream_sources(
 
     The pinned copy comes first (unless the policy ranks every track on its own), then local
     sources when the policy prefers them, then the playback user's own accounts, then the
-    best quality by tier and by the mapping's quality score, which favours local and
+    policy's preferred music service, then the best quality by tier and by the mapping's quality score, which favours local and
     in-library copies. Ties fall to the candidate's own instance and item id, so equal copies
     are tried in the same order at every selection. When the copy that comes first is known
     to be below the policy's upgrade quality, every copy of a better tier goes ahead of it:
@@ -206,6 +213,7 @@ def rank_stream_sources(
             (
                 _sort_key(
                     candidate.provider.instance_id,
+                    candidate.provider.domain,
                     candidate.mapping,
                     candidate.is_streaming,
                     pinned,
@@ -260,6 +268,7 @@ def rank_provider_mappings(
         mappings,
         key=lambda mapping: _sort_key(
             mapping.provider_instance,
+            mapping.provider_domain,
             mapping,
             mapping.provider_instance not in non_streaming,
             pinned,
@@ -279,7 +288,7 @@ def select_container_source(
 
     Local sources come first when the policy prefers them, then the playback user's own
     accounts, then an instance that lists every track the container has in the library, then
-    the best quality: the lowest tier among its copies, then their median score. Ties fall to
+    the policy's preferred music service, then the best quality: the lowest tier among its copies, then their median score. Ties fall to
     a local source, then to the instance id. Nothing is chosen when the policy ranks every
     track on its own.
 
@@ -305,7 +314,8 @@ def read_stream_source_policy(
     Return the source selection settings a playback runs under.
 
     A mode the settings do not know falls back to the default, an upgrade quality they do not
-    know to no upgrade.
+    know to no upgrade. A preferred music service is kept as stored, also while no source of it
+    is loaded.
 
     :param mass: The MusicAssistant instance.
     :param queue_id: The queue the playback is for; the settings apply to every queue for now.
@@ -319,11 +329,21 @@ def read_stream_source_policy(
     upgrade_below = _UPGRADE_TIERS.get(
         mass.streams.get_config_value(CONF_UPGRADE_BELOW_QUALITY, return_type=str)
     )
-    return StreamSourcePolicy(mode=mode, upgrade_below=upgrade_below)
+    preferred_service = mass.streams.get_config_value(CONF_PREFERRED_MUSIC_SERVICE, return_type=str)
+    return StreamSourcePolicy(
+        mode=mode,
+        upgrade_below=upgrade_below,
+        preferred_service=(
+            preferred_service
+            if preferred_service and preferred_service != PREFERRED_MUSIC_SERVICE_NONE
+            else None
+        ),
+    )
 
 
 def _sort_key(
     instance_id: str,
+    domain: str,
     mapping: ProviderMapping,
     is_streaming: bool,
     pinned: tuple[str, str] | None,
@@ -336,6 +356,7 @@ def _sort_key(
         policy.mode != StreamSourceMode.BEST_QUALITY_PER_TRACK and not is_pinned,
         policy.mode == StreamSourceMode.PREFER_LOCAL and is_streaming,
         instance_id not in preferred,
+        _not_preferred_service(domain, policy),
         -quality_tier(mapping.audio_format),
         # the mapping's score carries the local and in-library bonus
         -mapping.quality,
@@ -348,18 +369,24 @@ def _sort_key(
 
 def _container_key(
     listing: ContainerListing, preferred: Collection[str], policy: StreamSourcePolicy
-) -> tuple[bool, bool, bool, int, float, bool, str]:
+) -> tuple[bool, bool, bool, bool, int, float, bool, str]:
     """Return the ranking key of one instance's listing of a container; the lowest is chosen."""
     return (
         policy.mode == StreamSourceMode.PREFER_LOCAL and listing.is_streaming,
         listing.instance_id not in preferred,
         not listing.complete,
+        _not_preferred_service(listing.domain, policy),
         # a container plays as well as its poorest copy, then as its typical one
         -min(quality_tier(copy.audio_format) for copy in listing.copies),
         -median(copy.quality for copy in listing.copies),
         listing.is_streaming,
         listing.instance_id,
     )
+
+
+def _not_preferred_service(domain: str, policy: StreamSourcePolicy) -> bool:
+    """Return whether a source is not of the policy's preferred music service, if it has one."""
+    return policy.preferred_service is not None and domain != policy.preferred_service
 
 
 def _upgrade_shortfall(
