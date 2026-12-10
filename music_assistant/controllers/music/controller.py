@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import aclosing, suppress
 from copy import deepcopy
@@ -248,6 +249,9 @@ def _album_title_match(base: str, other: str) -> str:
         )
     return " OR ".join(matches)
 
+
+# seconds to wait for a music provider that reloads after its config was saved
+PROVIDER_RELOAD_WAIT: Final[float] = 30
 
 # the library folders the default MusicProvider.browse lists, by their path
 _LIBRARY_FOLDERS: Final[dict[str, MediaType]] = {
@@ -646,6 +650,68 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 f"{instance_id_or_domain} is not a music source of this user"
             )
         raise ProviderUnavailableError(f"{instance_id_or_domain} is not available")
+
+    @api_command("music/remove_provider_library_items", required_scope=Scope.LIBRARY_MANAGE)
+    async def remove_provider_library_items(
+        self, provider_instance_id: str, media_types: list[MediaType]
+    ) -> dict[str, dict[str, int]]:
+        """
+        Remove what a music source added to the library for media types it no longer syncs.
+
+        Turning off the library sync of a media type stops future syncs, but the items earlier
+        syncs added stay. This handles each of them as if it were removed at the source: it
+        leaves the library unless another source still holds it there. Nothing is written back
+        to the source, and its library there is left as it is.
+
+        :param provider_instance_id: The music source.
+        :param media_types: Media types whose library sync is turned off for this source.
+        :return: Per media type, how many items left the library ("removed") and how many
+            stayed because another source still holds them ("kept").
+        """
+        if not self.mass.config.can_manage_provider(provider_instance_id):
+            raise InsufficientPermissions(f"Not allowed to manage {provider_instance_id}")
+        for media_type in media_types:
+            if await self.mass.config.get_provider_config_value(
+                provider_instance_id, f"library_sync_{media_type.value}s"
+            ):
+                raise InvalidDataError(
+                    f"Library sync of {media_type.value}s is still on for {provider_instance_id}"
+                )
+        provider = await self._wait_for_music_provider(provider_instance_id)
+        result: dict[str, dict[str, int]] = {}
+        for media_type in media_types:
+            if not self.library_supported(provider, media_type):
+                continue
+            # a sync that was running when the option was turned off could add items back
+            await self.mass.tasks.unregister_scheduled_task_and_wait(
+                self._get_sync_task_id(provider, media_type)
+            )
+            removed, kept = await provider.remove_library_items(media_type)
+            self.logger.info(
+                "Removed %s %ss that %s added to the library, %s stay through another source",
+                removed,
+                media_type.value,
+                provider.name,
+                kept,
+            )
+            result[media_type.value] = {"removed": removed, "kept": kept}
+        return result
+
+    async def _wait_for_music_provider(self, provider_instance_id: str) -> MusicProvider:
+        """
+        Return a loaded music provider, waiting while it reloads.
+
+        Saving a provider's config reloads it shortly after, so a call that follows the save
+        can find it briefly unloaded.
+        """
+        deadline = time.monotonic() + PROVIDER_RELOAD_WAIT
+        while True:
+            provider = self.mass.get_provider(provider_instance_id, return_unavailable=True)
+            if isinstance(provider, MusicProvider):
+                return provider
+            if time.monotonic() >= deadline:
+                raise ProviderUnavailableError(f"Provider {provider_instance_id} is not loaded")
+            await asyncio.sleep(0.5)
 
     @api_command("music/sync", required_scope=Scope.LIBRARY_MANAGE)
     async def start_sync(

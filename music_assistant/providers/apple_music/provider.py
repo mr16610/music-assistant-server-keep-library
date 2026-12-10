@@ -386,6 +386,13 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 provider=self.instance_id,
             )
 
+    async def reset_library_sync_state(self, media_type: MediaType) -> None:
+        """Forget the last library sync, including the marker that lets a sync be skipped."""
+        await super().reset_library_sync_state(media_type)
+        await self.mass.cache.delete(
+            key=f"library_sync_state.{media_type.value}", provider=self.instance_id
+        )
+
     async def get_library_artists(self) -> AsyncGenerator[Artist]:
         """Retrieve library artists from the provider."""
         async for item in self._counted_listing(

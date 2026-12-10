@@ -1646,7 +1646,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             for watch in ready_watches:
                 watch.cancel()
 
-    async def _run_library_sync(self, media_type: MediaType) -> None:  # noqa: PLR0915
+    async def _run_library_sync(self, media_type: MediaType) -> None:
         """Sync the given media type into the library and process its deletions."""
         # this reference implementation may be overridden
         # with a provider specific approach if needed
@@ -1702,45 +1702,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 for db_id in prev_library_items:
                     if db_id not in cur_db_ids:
-                        try:
-                            library_item = await controller.get_library_item(db_id)
-                        except MediaNotFoundError:
-                            # edge case: the item is (already) removed from MA library as well
-                            continue
-                        # check if we have other provider-mappings (marked as in-library)
-                        remaining_providers_in_library = {
-                            x.provider_instance
-                            for x in library_item.provider_mappings
-                            if x.provider_instance != self.instance_id and x.in_library
-                        }
-                        if not remaining_providers_in_library and not self.is_streaming_provider:
-                            # for non-streaming providers (local files, library-middlemen
-                            # like subsonic/jellyfin/plex) an item removed from the provider
-                            # is actually gone; fully remove it to avoid dangling records
-                            # that stay visible in artist/album views where in_library is
-                            # not filtered on
-                            await controller.remove_item_from_library(db_id)
-                        else:
-                            if not remaining_providers_in_library:
-                                if media_type == MediaType.ALBUM and any(
-                                    mapping.provider_instance == self.instance_id
-                                    and mapping.in_library
-                                    for mapping in library_item.provider_mappings
-                                ):
-                                    # A successful sync detected an individual unsave. This is
-                                    # independent of the retention choice on source removal.
-                                    await controller.clear_library_retention(db_id)
-                                # the likes came from the sources that no longer hold the
-                                # item; a dislike is the user's own and survives
-                                await self.mass.music.favorites.clear_likes(media_type, db_id)
-                            # unmark this provider mapping as in_library = False
-                            # we keep it in the library database so we can keep the metadata
-                            for prov_map in library_item.provider_mappings:
-                                if prov_map.provider_instance == self.instance_id:
-                                    prov_map.in_library = False
-                            await controller.set_provider_mappings(
-                                db_id, library_item.provider_mappings
-                            )
+                        await self._remove_library_membership(controller, media_type, db_id)
                         await asyncio.sleep(0)  # yield to eventloop
             await self._remove_stale_provider_mappings(media_type, cur_db_ids)
         # store current list of id's in cache so we can track changes
@@ -1751,6 +1713,113 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             category=CACHE_CATEGORY_PREV_LIBRARY_IDS,
         )
         update_current_task_progress_text("Finalizing library sync")
+
+    async def _remove_library_membership(
+        self, controller: MediaControllerBase[Any], media_type: MediaType, db_id: int
+    ) -> bool:
+        """
+        Take a library item out of this provider's library, as when it was removed there.
+
+        Clears this provider's in-library mark on the item. A streaming provider keeps the
+        item and its mappings in the database for their metadata, and it leaves the library
+        unless another provider still holds it there. A non-streaming provider removes the
+        item entirely when no other provider holds it. Nothing is written back to the provider.
+
+        :param controller: The media controller of the media type.
+        :param media_type: The media type of the item.
+        :param db_id: The library id of the item.
+        :return: True if the item is no longer in the library, False if another provider
+            still holds it there or it was already gone.
+        """
+        try:
+            library_item = await controller.get_library_item(db_id)
+        except MediaNotFoundError:
+            # edge case: the item is (already) removed from MA library as well
+            return False
+        # check if we have other provider-mappings (marked as in-library)
+        remaining_providers_in_library = {
+            x.provider_instance
+            for x in library_item.provider_mappings
+            if x.provider_instance != self.instance_id and x.in_library
+        }
+        if not remaining_providers_in_library and not self.is_streaming_provider:
+            # for non-streaming providers (local files, library-middlemen
+            # like subsonic/jellyfin/plex) an item removed from the provider
+            # is actually gone; fully remove it to avoid dangling records
+            # that stay visible in artist/album views where in_library is
+            # not filtered on
+            await controller.remove_item_from_library(db_id)
+            return True
+        if not remaining_providers_in_library:
+            if media_type == MediaType.ALBUM and any(
+                mapping.provider_instance == self.instance_id and mapping.in_library
+                for mapping in library_item.provider_mappings
+            ):
+                # A successful sync detected an individual unsave. This is
+                # independent of the retention choice on source removal.
+                await controller.clear_library_retention(db_id)
+            # the likes came from the sources that no longer hold the
+            # item; a dislike is the user's own and survives
+            await self.mass.music.favorites.clear_likes(media_type, db_id)
+        # unmark this provider mapping as in_library = False
+        # we keep it in the library database so we can keep the metadata
+        for prov_map in library_item.provider_mappings:
+            if prov_map.provider_instance == self.instance_id:
+                prov_map.in_library = False
+        await controller.set_provider_mappings(db_id, library_item.provider_mappings)
+        return not remaining_providers_in_library
+
+    async def remove_library_items(self, media_type: MediaType) -> tuple[int, int]:
+        """
+        Remove what this provider added to the library for one media type.
+
+        For a media type whose library sync was turned off: the items it synced stay
+        in the library otherwise, because only a sync of that type removes them. Each item
+        this provider holds in the library is handled as if it were removed at the provider,
+        and the remembered sync state is reset so turning the sync back on imports everything
+        again. Nothing is written back to the provider.
+
+        :param media_type: The media type to remove.
+        :return: The number of items that left the library, and the number that stayed
+            because another provider still holds them there.
+        """
+        controller = self.mass.music.get_controller(media_type)
+        db_ids = {
+            int(row["item_id"])
+            async for row in self.mass.music.database.iter_items(
+                DB_TABLE_PROVIDER_MAPPINGS,
+                {
+                    "media_type": media_type.value,
+                    "provider_instance": self.instance_id,
+                    "in_library": True,
+                },
+            )
+        }
+        removed = 0
+        kept = 0
+        for db_id in sorted(db_ids):
+            if await self._remove_library_membership(controller, media_type, db_id):
+                removed += 1
+            else:
+                kept += 1
+            await asyncio.sleep(0)  # yield to eventloop
+        await self.reset_library_sync_state(media_type)
+        return removed, kept
+
+    async def reset_library_sync_state(self, media_type: MediaType) -> None:
+        """
+        Forget what the last library sync of a media type saw.
+
+        A provider that skips a sync when its library did not change since the last one
+        clears that state here as well, so the next sync imports the whole library again.
+
+        :param media_type: The media type whose sync state to forget.
+        """
+        await self.mass.cache.delete(
+            key=media_type.value,
+            provider=self.instance_id,
+            category=CACHE_CATEGORY_PREV_LIBRARY_IDS,
+        )
 
     def _update_sync_task_item_status(
         self, media_type: MediaType, processed_items: int, item_name: str | None = None
