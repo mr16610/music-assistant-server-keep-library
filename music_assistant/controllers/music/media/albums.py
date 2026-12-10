@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import groupby
 from time import time
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -146,6 +147,8 @@ class _BaseTracksMemo:
 
     resolved: bool = False
     tracks: list[Track] | None = None
+    # providers are searched concurrently, so the first caller loads and the rest wait
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class AlbumsController(MediaControllerBase[Album]):
@@ -178,6 +181,11 @@ class AlbumsController(MediaControllerBase[Album]):
         )
         self.mass.register_api_command(
             f"music/{api_base}/album_versions", self.versions, required_scope=Scope.LIBRARY_READ
+        )
+        self.mass.register_api_command(
+            f"music/{api_base}/match_candidate_providers",
+            self.match_candidate_providers,
+            required_scope=Scope.LIBRARY_READ,
         )
         self.mass.register_api_command(
             f"music/{api_base}/match_candidates",
@@ -989,40 +997,67 @@ class AlbumsController(MediaControllerBase[Album]):
                     self.logger.debug("Tidal album restoration paused: %s", type(err).__name__)
                     return
 
+    async def match_candidate_providers(self, db_id: str | int) -> list[dict[str, str]]:
+        """
+        Return the music providers match_candidates searches for a library album.
+
+        A client can search each of them separately with match_candidates and show the
+        results of a fast provider while a slower or rate limited one is still searching.
+
+        :param db_id: The library album id.
+        """
+        await self.get_library_item(int(db_id))
+        return [
+            {
+                "provider_instance": provider.instance_id,
+                "provider_domain": provider.domain,
+                "provider_name": provider.name,
+            }
+            for provider in self._match_candidate_providers()
+        ]
+
     async def match_candidates(
-        self, db_id: str | int, include_rejected: bool = False
+        self,
+        db_id: str | int,
+        include_rejected: bool = False,
+        provider_instance: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Discover and validate candidate matches on other streaming providers for a library album.
 
         Returns confirmed matches first, followed by plausible candidates that require user
         confirmation. Unrelated artists and previously rejected candidates are excluded.
+        Providers are searched concurrently.
 
         :param db_id: The library album id.
         :param include_rejected: When True, include candidates previously rejected by the user.
+        :param provider_instance: Only search this provider instance, one of those
+            match_candidate_providers returns.
         """
         album_id = int(db_id)
         db_album = await self.get_library_item(album_id)
+        providers = self._match_candidate_providers()
+        if provider_instance is not None:
+            providers = [p for p in providers if p.instance_id == provider_instance]
+            if not providers:
+                msg = f"Provider {provider_instance} cannot be searched for album matches"
+                raise ProviderUnavailableError(msg)
         rejected = set() if include_rejected else await self._get_rejected_candidates(album_id)
         existing_keys = {
             (pm.provider_instance, pm.item_id) for pm in db_album.provider_mappings if pm.available
         }
         base_tracks_memo = _BaseTracksMemo()
+        discovered_per_provider = await asyncio.gather(
+            *(
+                self._discover_provider_candidates(
+                    db_album, provider, base_tracks_memo, rejected=rejected
+                )
+                for provider in providers
+            )
+        )
         seen: set[tuple[str, str]] = set()
         candidates: list[dict[str, Any]] = []
-
-        for provider in self.mass.music.providers:
-            if not provider.available:
-                continue
-            if ProviderFeature.SEARCH not in provider.supported_features:
-                continue
-            if MediaType.ALBUM not in provider.supported_media_types:
-                continue
-            if not provider.is_streaming_provider:
-                continue
-            discovered = await self._discover_provider_candidates(
-                db_album, provider, base_tracks_memo, rejected=rejected
-            )
+        for provider, discovered in zip(providers, discovered_per_provider, strict=True):
             for prov_album, evidence in discovered:
                 key = (provider.instance_id, prov_album.item_id)
                 if key in seen or key in existing_keys:
@@ -1050,6 +1085,17 @@ class AlbumsController(MediaControllerBase[Album]):
 
         candidates.sort(key=lambda c: 0 if c["evidence"] == "match" else 1)
         return candidates
+
+    def _match_candidate_providers(self) -> list[MusicProvider]:
+        """Return the available streaming providers that can search albums."""
+        return [
+            provider
+            for provider in self.mass.music.providers
+            if provider.available
+            and ProviderFeature.SEARCH in provider.supported_features
+            and MediaType.ALBUM in provider.supported_media_types
+            and provider.is_streaming_provider
+        ]
 
     async def confirm_match(
         self, db_id: str | int, provider_instance: str, provider_item_id: str
@@ -2356,6 +2402,10 @@ class AlbumsController(MediaControllerBase[Album]):
             return evidence
         # ambiguous metadata: resolve conservatively with ordered track fingerprints
         base_tracks = await self._resolve_base_album_tracks(db_album, base_tracks_memo)
+        if not base_tracks:
+            # without a base tracklist a fingerprint cannot decide, so the candidate's
+            # tracklist is not fetched: on a rate limited provider every request counts
+            return await self._musicbrainz_album_evidence(db_album, prov_album)
         try:
             compare_tracks = await provider.get_album_tracks(prov_album.item_id)
         except PROVIDER_FETCH_ERRORS as err:
@@ -2383,9 +2433,10 @@ class AlbumsController(MediaControllerBase[Album]):
         self, db_album: Album, base_tracks_memo: _BaseTracksMemo
     ) -> list[Track] | None:
         """Return the memoized base tracklist, resolving it once on first use."""
-        if not base_tracks_memo.resolved:
-            base_tracks_memo.tracks = await self._load_base_album_tracks(db_album)
-            base_tracks_memo.resolved = True
+        async with base_tracks_memo.lock:
+            if not base_tracks_memo.resolved:
+                base_tracks_memo.tracks = await self._load_base_album_tracks(db_album)
+                base_tracks_memo.resolved = True
         return base_tracks_memo.tracks
 
     async def _load_base_album_tracks(self, db_album: Album) -> list[Track] | None:

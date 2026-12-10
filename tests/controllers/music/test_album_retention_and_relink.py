@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -629,6 +630,162 @@ async def test_reconcile_greyed_out_album_propose_confirm_undo_and_retry(
         assert {(pm.provider_instance, pm.item_id) for pm in rematched.provider_mappings} == {
             (APPLE_INSTANCE, "am-ds-1988")
         }
+
+
+async def _greyed_out_money_for_nothing(mass: MusicAssistant) -> int:
+    """Add a Tidal album to the library, remove Tidal and return the greyed-out album id."""
+    album = await mass.music.albums.add_item_to_library(
+        _make_album(
+            "tidal-ds",
+            TIDAL_INSTANCE,
+            "tidal",
+            "Money For Nothing",
+            "Dire Straits",
+            in_library=True,
+            year=1988,
+        )
+    )
+    await mass.music.cleanup_provider(TIDAL_INSTANCE)
+    return int(album.item_id)
+
+
+def _patch_providers(mass: MusicAssistant, providers: list[Any]) -> Any:
+    """Patch the music providers and provider lookup of mass to the given fakes."""
+    by_id = {}
+    for prov in providers:
+        by_id[prov.instance_id] = prov
+        by_id[prov.domain] = prov
+    stack = contextlib.ExitStack()
+    stack.enter_context(
+        patch.object(
+            type(mass.music), "providers", new_callable=PropertyMock, return_value=providers
+        )
+    )
+    stack.enter_context(
+        patch.object(mass, "get_provider", side_effect=lambda prov_id, **_kw: by_id.get(prov_id))
+    )
+    return stack
+
+
+async def test_match_candidates_can_be_searched_per_provider(mass: MusicAssistant) -> None:
+    """A client can list the searchable providers and search each of them on its own."""
+    album_id = await _greyed_out_money_for_nothing(mass)
+    spotify = _make_fake_streaming_provider(
+        SPOTIFY_INSTANCE,
+        "spotify",
+        "Spotify",
+        [
+            _make_album(
+                "sp-ds", SPOTIFY_INSTANCE, "spotify", "Money For Nothing", "Dire Straits", year=1988
+            )
+        ],
+    )
+    apple = _make_fake_streaming_provider(
+        APPLE_INSTANCE,
+        "apple_music",
+        "Apple Music",
+        [
+            _make_album(
+                "am-ds",
+                APPLE_INSTANCE,
+                "apple_music",
+                "Money For Nothing",
+                "Dire Straits",
+                year=1988,
+            )
+        ],
+    )
+    with _patch_providers(mass, [spotify, apple]):
+        providers = await mass.music.albums.match_candidate_providers(album_id)
+        assert providers == [
+            {
+                "provider_instance": SPOTIFY_INSTANCE,
+                "provider_domain": "spotify",
+                "provider_name": "Spotify",
+            },
+            {
+                "provider_instance": APPLE_INSTANCE,
+                "provider_domain": "apple_music",
+                "provider_name": "Apple Music",
+            },
+        ]
+        apple_only = await mass.music.albums.match_candidates(
+            album_id, provider_instance=APPLE_INSTANCE
+        )
+        assert [c["item_id"] for c in apple_only] == ["am-ds"]
+        spotify.search.assert_not_awaited()
+
+        everything = await mass.music.albums.match_candidates(album_id)
+        assert sorted(c["item_id"] for c in everything) == ["am-ds", "sp-ds"]
+
+        with pytest.raises(ProviderUnavailableError):
+            await mass.music.albums.match_candidates(album_id, provider_instance=TIDAL_INSTANCE)
+
+
+async def test_match_candidates_searches_providers_concurrently(mass: MusicAssistant) -> None:
+    """A slow provider does not hold back the search of another provider."""
+    album_id = await _greyed_out_money_for_nothing(mass)
+    spotify = _make_fake_streaming_provider(
+        SPOTIFY_INSTANCE,
+        "spotify",
+        "Spotify",
+        [
+            _make_album(
+                "sp-ds", SPOTIFY_INSTANCE, "spotify", "Money For Nothing", "Dire Straits", year=1988
+            )
+        ],
+    )
+    apple = _make_fake_streaming_provider(
+        APPLE_INSTANCE,
+        "apple_music",
+        "Apple Music",
+        [
+            _make_album(
+                "am-ds",
+                APPLE_INSTANCE,
+                "apple_music",
+                "Money For Nothing",
+                "Dire Straits",
+                year=1988,
+            )
+        ],
+    )
+    apple_searched = asyncio.Event()
+    spotify_search = spotify.search.side_effect
+    apple_search = apple.search.side_effect
+
+    async def _slow_spotify_search(*args: Any, **kwargs: Any) -> Any:
+        # Spotify only answers once Apple Music was searched: a sequential search would hang
+        await apple_searched.wait()
+        return await spotify_search(*args, **kwargs)
+
+    async def _apple_search(*args: Any, **kwargs: Any) -> Any:
+        apple_searched.set()
+        return await apple_search(*args, **kwargs)
+
+    spotify.search.side_effect = _slow_spotify_search
+    apple.search.side_effect = _apple_search
+    with _patch_providers(mass, [spotify, apple]):
+        candidates = await asyncio.wait_for(mass.music.albums.match_candidates(album_id), 5)
+    assert sorted(c["item_id"] for c in candidates) == ["am-ds", "sp-ds"]
+
+
+async def test_match_candidates_skip_tracklists_without_a_base_tracklist(
+    mass: MusicAssistant,
+) -> None:
+    """An album without a playable source has no tracklist, so candidates' are not fetched."""
+    album_id = await _greyed_out_money_for_nothing(mass)
+    # a different year leaves the remaster ambiguous, which used to fetch its tracklist
+    remaster = _make_album(
+        "sp-ds-2022", SPOTIFY_INSTANCE, "spotify", "Money For Nothing", "Dire Straits", year=2022
+    )
+    spotify = _make_fake_streaming_provider(SPOTIFY_INSTANCE, "spotify", "Spotify", [remaster])
+    with _patch_providers(mass, [spotify]):
+        candidates = await mass.music.albums.match_candidates(album_id)
+    assert [(c["item_id"], c["evidence"]) for c in candidates] == [
+        ("sp-ds-2022", "needs_confirmation")
+    ]
+    spotify.get_album_tracks.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
