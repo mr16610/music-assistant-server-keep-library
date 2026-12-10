@@ -105,6 +105,7 @@ from .album_tracks import AlbumListing, album_listing, album_track_backfills, ma
 from .base import (
     EXTERNAL_ID_LOOKUP_ERRORS,
     MAX_EXTERNAL_ID_MATCH_LOOKUPS,
+    REMOVING_PROVIDER,
     TEMPORARY_LOOKUP_ERRORS,
     MediaControllerBase,
 )
@@ -480,12 +481,13 @@ class AlbumsController(MediaControllerBase[Album]):
     async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:
         """Delete item from the library(database)."""
         db_id = int(item_id)  # ensure integer
-        # recursively also remove album tracks
-        for db_track in await self.get_library_album_tracks(db_id):
-            if not recursive:
-                raise MusicAssistantError("Album still has tracks linked")
-            with contextlib.suppress(MediaNotFoundError):
-                await self.mass.music.tracks.remove_item_from_library(db_track.item_id)
+        if not REMOVING_PROVIDER.get():
+            # recursively also remove album tracks
+            for db_track in await self.get_library_album_tracks(db_id):
+                if not recursive:
+                    raise MusicAssistantError("Album still has tracks linked")
+                with contextlib.suppress(MediaNotFoundError):
+                    await self.mass.music.tracks.remove_item_from_library(db_track.item_id)
         # remove the item before its relations so failed analysis cleanup leaves it intact
         await super().remove_item_from_library(item_id)
         # delete entry(s) from albumtracks table

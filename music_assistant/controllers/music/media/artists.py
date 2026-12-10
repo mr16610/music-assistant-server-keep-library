@@ -98,7 +98,7 @@ from music_assistant.models.music_provider import (
 from music_assistant.providers.musicbrainz.constants import MUSICBRAINZ_WEB_URL
 from music_assistant.providers.musicbrainz.listenbrainz import ListenBrainzClient
 
-from .base import MediaControllerBase
+from .base import REMOVING_PROVIDER, MediaControllerBase
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Container, Hashable, Mapping, Sequence
@@ -292,6 +292,7 @@ class ArtistsController(MediaControllerBase[Artist]):
             extra_query_params=extra_query_params,
             played_only=played_only,
             in_library_only=True,
+            include_retained=provider is None,
             summary=summary,
             reachable_via=reachable_via,
             random_seed=random_seed,
@@ -1637,7 +1638,8 @@ class ArtistsController(MediaControllerBase[Artist]):
         library_item = await self.get_library_item(db_id)
 
         if library_item.artist_type == ArtistType.SINGER:
-            await self._remove_music_artist_from_library(db_id=db_id, recursive=recursive)
+            if not REMOVING_PROVIDER.get():
+                await self._remove_music_artist_from_library(db_id=db_id, recursive=recursive)
         elif library_item.artist_type in (ArtistType.AUTHOR, ArtistType.NARRATOR):
             await self._remove_author_narrator_from_library(db_id=db_id, recursive=recursive)
         else:

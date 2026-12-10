@@ -201,6 +201,7 @@ RELATION_TABLE_COLUMNS = {
 # When set (task-local), per-item MEDIA_ITEM_ADDED/UPDATED events and the on_item_updated
 # provider write-back are suppressed, so bulk operations (provider sync, provider cleanup)
 # don't flood subscribers with one event per touched item.
+REMOVING_PROVIDER: ContextVar[bool] = ContextVar("REMOVING_PROVIDER", default=False)
 SUPPRESS_MEDIA_ITEM_UPDATES: ContextVar[bool] = ContextVar(
     "SUPPRESS_MEDIA_ITEM_UPDATES", default=False
 )

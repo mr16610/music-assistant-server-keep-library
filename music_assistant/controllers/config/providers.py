@@ -510,7 +510,9 @@ class ProviderConfigMixin:
         self.mass.signal_event(EventType.PROVIDERS_UPDATED, data=self.mass.providers)
 
     @api_command("config/providers/remove", required_scope=Scope.CONFIG_PROVIDERS_OWN)
-    async def remove_provider_config(self, instance_id: str) -> None:
+    async def remove_provider_config(
+        self, instance_id: str, keep_library: bool | None = None
+    ) -> None:
         """
         Remove a provider instance and its config.
 
@@ -518,6 +520,7 @@ class ProviderConfigMixin:
         source it owns.
 
         :param instance_id: The provider instance to remove.
+        :param keep_library: Preserve saved music and playlists. None uses legacy removal behavior.
         """
         conf_key = f"{CONF_PROVIDERS}/{instance_id}"
         existing = self.get(conf_key)
@@ -533,6 +536,8 @@ class ProviderConfigMixin:
         if prov_manifest is not None and prov_manifest.builtin:
             msg = f"Builtin provider {prov_manifest.name} can not be removed."
             raise RuntimeError(msg)
+        if existing["type"] == "music" and keep_library is not None:
+            await self.mass.music.prepare_provider_library_removal(instance_id, keep_library)
         self.remove(conf_key)
         self._store_default_names(existing["domain"])
         await self.mass.unload_provider(instance_id, True)

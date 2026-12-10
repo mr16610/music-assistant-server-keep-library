@@ -134,6 +134,7 @@ from music_assistant.controllers.music.media.artists import ArtistsController
 from music_assistant.controllers.music.media.audiobooks import AudiobooksController
 from music_assistant.controllers.music.media.base import (
     REFRESH_FETCH_ERRORS,
+    REMOVING_PROVIDER,
     SUPPRESS_MEDIA_ITEM_UPDATES,
 )
 from music_assistant.controllers.music.media.genres import GenreController
@@ -2715,6 +2716,35 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """
         return [provider.instance_id for provider in self.providers if provider.available]
 
+    async def prepare_provider_library_removal(self, provider_instance: str, keep: bool) -> None:
+        """Prepare local library state before disconnecting a music source."""
+        params = {"provider": provider_instance, "keep": keep}
+        if keep:
+            await self.playlists.preserve_provider_playlists(provider_instance)
+        await self.database.execute_write(
+            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
+            f"SELECT p.media_type, p.item_id, 'provider_removed' FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
+            "WHERE p.provider_instance = :provider AND p.media_type IN ('artist','track','album') "
+            f"AND (p.in_library = 1 OR EXISTS (SELECT 1 FROM {DB_TABLE_FAVORITES} f "
+            "WHERE f.media_type = p.media_type AND f.item_id = p.item_id AND f.favorite = 1)) "
+            f"AND (:keep OR EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} alt "
+            "WHERE alt.media_type = p.media_type AND alt.item_id = p.item_id "
+            "AND alt.provider_instance != :provider))",
+            params,
+        )
+        if not keep:
+            await self.database.execute_write(
+                f"DELETE FROM {DB_TABLE_LIBRARY_RETENTION} AS r "
+                f"WHERE EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
+                "WHERE p.media_type = r.media_type AND p.item_id = r.item_id AND p.provider_instance = :provider) "
+                f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
+                "WHERE p.media_type = r.media_type AND p.item_id = r.item_id AND p.provider_instance != :provider)",
+                params,
+            )
+            self.mass.config.set_raw_core_config_value(
+                self.domain, f"discard_library_{provider_instance}", True
+            )
+
     async def cleanup_provider(self, provider_instance: str) -> None:
         """Cleanup provider records from the database."""
         deleted_providers = self.mass.config.get_raw_core_config_value(
@@ -2740,23 +2770,24 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # always clear cache when a provider is removed
         await self.mass.cache.clear()
 
-        # retain curated (in_library or favorited) albums before removing provider mappings
-        # so removing a music service greys them out instead of deleting them
-        await self.database.execute(
-            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
-            f"SELECT DISTINCT 'album', item_id, 'provider_removed' "
-            f"FROM {DB_TABLE_PROVIDER_MAPPINGS} "
-            "WHERE media_type = 'album' AND provider_instance = :provider_instance "
-            "AND in_library = 1",
-            {"provider_instance": provider_instance},
-        )
-        await self.database.execute(
-            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
-            f"SELECT DISTINCT 'album', item_id, 'favorite' "
-            f"FROM {DB_TABLE_FAVORITES} "
-            "WHERE media_type = 'album' AND favorite = 1",
-        )
-        await self.database.commit()
+        if not self.mass.config.get_raw_core_config_value(
+            self.domain, f"discard_library_{provider_instance}", False
+        ):
+            await self.database.execute(
+                f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
+                f"SELECT DISTINCT 'album', item_id, 'provider_removed' "
+                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+                "WHERE media_type = 'album' AND provider_instance = :provider_instance "
+                "AND in_library = 1",
+                {"provider_instance": provider_instance},
+            )
+            await self.database.execute(
+                f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
+                f"SELECT DISTINCT 'album', item_id, 'favorite' "
+                f"FROM {DB_TABLE_FAVORITES} "
+                "WHERE media_type = 'album' AND favorite = 1",
+            )
+            await self.database.commit()
 
         # cleanup media items from db matched to deleted provider
         self.logger.info(
@@ -2767,6 +2798,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # suppress the per-item MEDIA_ITEM_UPDATED events during this bulk removal so we
         # don't flood subscribers; they refresh once via the PROVIDERS_UPDATED event
         token = SUPPRESS_MEDIA_ITEM_UPDATES.set(True)
+        removal_token = REMOVING_PROVIDER.set(True)
         try:
             for ctrl in (
                 # order is important here to recursively cleanup bottom up
@@ -2805,6 +2837,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                         )
                         errors += 1
         finally:
+            REMOVING_PROVIDER.reset(removal_token)
             SUPPRESS_MEDIA_ITEM_UPDATES.reset(token)
 
         # remove all orphaned items (not in provider mappings table anymore)
@@ -2826,6 +2859,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if errors == 0:
             # cleanup successful, remove from the deleted_providers setting
             self.logger.info("Provider %s removed from library", provider_instance)
+            self.mass.config.set_raw_core_config_value(
+                self.domain, f"discard_library_{provider_instance}", None
+            )
             deleted_providers.remove(provider_instance)
             self.mass.config.set_raw_core_config_value(
                 self.domain, CONF_DELETED_PROVIDERS, deleted_providers

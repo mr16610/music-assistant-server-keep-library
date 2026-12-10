@@ -46,7 +46,9 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import (
+    DB_TABLE_FAVORITES,
     DB_TABLE_PLAYLISTS,
+    DB_TABLE_PROVIDER_MAPPINGS,
     EXTERNAL_ID_PROVIDER,
     HOMEASSISTANT_SYSTEM_USER,
     PLAYLIST_MEDIA_TYPES,
@@ -85,7 +87,11 @@ from music_assistant.helpers.playlists import (
     generate_m3u,
     media_item_to_playlist_item,
 )
-from music_assistant.helpers.provider_access import access_allows, visible_music_sources
+from music_assistant.helpers.provider_access import (
+    access_allows,
+    source_access,
+    visible_music_sources,
+)
 from music_assistant.helpers.throttle_retry import is_rate_limit_error
 from music_assistant.helpers.uri import create_uri, parse_uri
 from music_assistant.models.media_capabilities import MediaCatalogMixin
@@ -639,6 +645,78 @@ class PlaylistController(MediaControllerBase[Playlist]):
         # playlists can only be matched on the same provider (if not unique)
         if self.mass.music.match_provider_instances(db_item):
             await self.add_provider_mappings(db_item.item_id, db_item.provider_mappings)
+
+    async def preserve_provider_playlists(self, provider_instance: str) -> None:
+        """Copy saved playlists into the builtin provider before the source disconnects."""
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT p.item_id, MIN(p.provider_item_id) AS provider_item_id "
+            f"FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
+            "WHERE p.media_type = 'playlist' AND p.provider_instance = :provider "
+            f"AND (p.in_library = 1 OR EXISTS (SELECT 1 FROM {DB_TABLE_FAVORITES} f "
+            "WHERE f.media_type = p.media_type AND f.item_id = p.item_id AND f.favorite = 1)) "
+            "GROUP BY p.item_id ORDER BY p.item_id",
+            {"provider": provider_instance},
+            limit=0,
+        )
+        snapshots: list[tuple[Playlist, list[PlaylistItem]]] = []
+        for row in rows:
+            playlist = await self.get_library_item(row["item_id"])
+            if self._is_builtin_playlist(playlist):
+                continue
+            if self._playlist_provider(provider_instance, strict_provider_instance=True) is None:
+                raise ProviderUnavailableError(f"Cannot read playlists from {provider_instance}")
+            items = [
+                media_item_to_playlist_item(track)
+                async for track in self.iter_tracks(
+                    row["provider_item_id"],
+                    provider_instance,
+                    force_refresh=True,
+                    strict_provider_instance=True,
+                )
+            ]
+            snapshots.append((playlist, items))
+        if not snapshots:
+            return
+
+        provider = self.mass.get_provider("builtin")
+        if not isinstance(provider, MusicProvider):
+            raise ProviderUnavailableError("Builtin provider is not available")
+        builtin = cast("BuiltinProvider", provider)
+        provider_access = source_access(self.mass, provider_instance)
+        for playlist, items in snapshots:
+            access = playlist.access
+            if access is None and provider_access is not None:
+                access = PlaylistAccess(
+                    owner=provider_access.owner,
+                    sharing=provider_access.sharing,
+                    shared_users=provider_access.shared_users,
+                )
+            if items:
+                image_url = playlist.image.path if playlist.image else None
+                local, _ = await builtin.import_playlist(
+                    generate_m3u(playlist.name, items, image_url)
+                )
+            else:
+                local = await builtin.create_playlist(playlist.name, {MediaType.TRACK})
+            for mapping in local.provider_mappings:
+                mapping.in_library = True
+            try:
+                await self.mass.music.database.update(
+                    self.db_table,
+                    {"item_id": int(playlist.item_id)},
+                    {
+                        "access": serialize_to_json(access),
+                        "is_editable": local.is_editable,
+                        "is_dynamic": False,
+                    },
+                )
+                await self.add_provider_mappings(playlist.item_id, local.provider_mappings)
+            except Exception:
+                # A retry can reuse a conversion whose mapping was written before a later error.
+                current = await self.get_library_item(playlist.item_id)
+                if not self._is_builtin_playlist(current):
+                    await builtin.library_remove(local.item_id, MediaType.PLAYLIST)
+                raise
 
     async def export_playlist(self, db_playlist_id: str | int) -> str:
         """

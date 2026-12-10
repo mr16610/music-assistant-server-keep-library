@@ -16,11 +16,12 @@ from music_assistant_models.enums import (
     ProviderSharing,
     ProviderType,
 )
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import (
     Album,
     Artist,
     MediaItemImage,
+    Playlist,
     ProviderMapping,
     Track,
     UniqueList,
@@ -28,8 +29,10 @@ from music_assistant_models.media_items import (
 
 from music_assistant.constants import CONF_PROVIDERS, DB_TABLE_LIBRARY_RETENTION
 from music_assistant.controllers.music.migrations import _migrate_library_retention
+from music_assistant.helpers.playlists import parse_m3u
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
+from music_assistant.providers.builtin import BuiltinProvider
 
 TIDAL_INSTANCE = "tidal--AbCd1234"
 SPOTIFY_INSTANCE = "spotify--EfGh5678"
@@ -145,6 +148,165 @@ def _make_fake_streaming_provider(
     prov.get_album = AsyncMock(side_effect=_get_album)
     prov.get_album_tracks = AsyncMock(side_effect=_get_album_tracks)
     return prov
+
+
+@pytest.mark.parametrize("keep", [True, False])
+async def test_source_removal_choice_preserves_shared_tracks(
+    mass: MusicAssistant, keep: bool
+) -> None:
+    """Apply the dialog choice without cascading into tracks from a different source."""
+    source = TIDAL_INSTANCE
+    album = _make_album("album", source, "tidal", "Saved album", "Saved artist")
+    artist = await mass.music.artists.add_item_to_library(album.artists[0])
+    saved_album = await mass.music.albums.add_item_to_library(album)
+    track = Track(
+        item_id="track",
+        provider=source,
+        name="Saved track",
+        artists=album.artists,
+        album=album,
+        provider_mappings={
+            ProviderMapping(
+                item_id="track", provider_instance=source, provider_domain="tidal", in_library=True
+            )
+        },
+    )
+    saved_track = await mass.music.tracks.add_item_to_library(track)
+    track.item_id = "shared"
+    track.name = "Shared track"
+    track.provider_mappings = {
+        ProviderMapping(
+            item_id="shared", provider_instance=source, provider_domain="tidal", in_library=True
+        ),
+        ProviderMapping(
+            item_id="shared",
+            provider_instance=APPLE_INSTANCE,
+            provider_domain="apple_music",
+            in_library=False,
+        ),
+    }
+    shared_track = await mass.music.tracks.add_item_to_library(track)
+    config_key = f"{CONF_PROVIDERS}/{source}"
+    mass.config.set(config_key, {"domain": "tidal", "type": ProviderType.MUSIC.value})
+    with patch.object(mass.webserver.auth, "cleanup_user_shortcuts", new_callable=AsyncMock):
+        await mass.config.remove_provider_config(source, keep_library=keep)
+    await mass.music._cleanup_database()
+
+    for item, controller in (
+        (saved_album, mass.music.albums),
+        (saved_track, mass.music.tracks),
+        (artist, mass.music.artists),
+    ):
+        listed = {entry.item_id for entry in await controller.library_items()}
+        assert (item.item_id in listed) == keep
+        if keep:
+            retained = await controller.get_library_item(item.item_id)
+            assert not retained.available
+            assert not retained.provider_mappings
+        else:
+            with pytest.raises(MediaNotFoundError):
+                await controller.get_library_item(item.item_id)
+
+    assert shared_track.item_id in {
+        entry.item_id for entry in await mass.music.tracks.library_items()
+    }
+    shared = await mass.music.tracks.get_library_item(shared_track.item_id)
+    assert {mapping.provider_instance for mapping in shared.provider_mappings} == {APPLE_INSTANCE}
+
+
+@pytest.mark.parametrize("mode", ["keep", "empty", "unreadable", "discard"])
+async def test_keep_source_library_converts_playlist_before_disconnect(
+    mass: MusicAssistant, mode: str
+) -> None:
+    """Keep the original playlist ID and repeated entries, or leave the provider connected."""
+    source = TIDAL_INSTANCE
+    unreadable = mode == "unreadable"
+    config_key = f"{CONF_PROVIDERS}/{source}"
+    mass.config.set(config_key, {"domain": "tidal", "type": ProviderType.MUSIC.value})
+    playlists = mass.music.playlists
+    saved = await playlists.add_item_to_library(
+        Playlist(
+            item_id="saved",
+            provider=source,
+            name="Saved playlist",
+            is_dynamic=True,
+            provider_mappings={
+                ProviderMapping(
+                    item_id="saved",
+                    provider_instance=source,
+                    provider_domain="tidal",
+                    in_library=True,
+                )
+            },
+        )
+    )
+    entries = [
+        Track(item_id=item_id, name=item_id, provider=source, provider_mappings=set())
+        for item_id in (() if mode == "empty" else ("first", "second", "first"))
+    ]
+
+    async def iter_tracks(*_args: Any, **_kwargs: Any) -> Any:
+        for entry in entries:
+            yield entry
+        if unreadable:
+            raise ProviderUnavailableError("Failed to read the next page")
+
+    builtin = MagicMock(spec=BuiltinProvider)
+    builtin.import_playlist = AsyncMock(
+        return_value=(
+            Playlist(
+                item_id="local",
+                provider="builtin",
+                name=saved.name,
+                is_editable=True,
+                provider_mappings={
+                    ProviderMapping(
+                        item_id="local", provider_instance="builtin", provider_domain="builtin"
+                    )
+                },
+            ),
+            1,
+        )
+    )
+    builtin.create_playlist = AsyncMock(return_value=builtin.import_playlist.return_value[0])
+    with (
+        patch.object(playlists, "_playlist_provider", return_value=MagicMock()),
+        patch.object(playlists, "iter_tracks", side_effect=iter_tracks),
+        patch.object(
+            mass,
+            "get_provider",
+            side_effect=lambda *args, **_kwargs: builtin if args[0] == "builtin" else None,
+        ),
+        patch.object(mass.webserver.auth, "cleanup_user_shortcuts", new_callable=AsyncMock),
+    ):
+        if unreadable:
+            with pytest.raises(ProviderUnavailableError):
+                await mass.config.remove_provider_config(source, keep_library=True)
+        else:
+            await mass.config.remove_provider_config(source, keep_library=mode != "discard")
+
+    if mode == "discard":
+        assert mass.config.get(config_key) is None
+        builtin.import_playlist.assert_not_awaited()
+        with pytest.raises(MediaNotFoundError):
+            await playlists.get_library_item(saved.item_id)
+        return
+
+    current = await playlists.get_library_item(saved.item_id)
+    if unreadable:
+        assert mass.config.get(config_key) is not None
+        builtin.import_playlist.assert_not_awaited()
+        assert {mapping.provider_instance for mapping in current.provider_mappings} == {source}
+    else:
+        assert mass.config.get(config_key) is None
+        assert {mapping.provider_instance for mapping in current.provider_mappings} == {"builtin"}
+        assert current.is_editable
+        assert not current.is_dynamic
+        if mode == "empty":
+            builtin.create_playlist.assert_awaited_once_with(saved.name, {MediaType.TRACK})
+        else:
+            m3u = builtin.import_playlist.await_args.args[0]
+            assert [item.path for item in parse_m3u(m3u)] == [entry.uri for entry in entries]
 
 
 @pytest.mark.parametrize(
