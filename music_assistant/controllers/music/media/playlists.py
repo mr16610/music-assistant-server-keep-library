@@ -647,7 +647,15 @@ class PlaylistController(MediaControllerBase[Playlist]):
             await self.add_provider_mappings(db_item.item_id, db_item.provider_mappings)
 
     async def preserve_provider_playlists(self, provider_instance: str) -> None:
-        """Copy saved playlists into the builtin provider before the source disconnects."""
+        """
+        Copy saved playlists into the builtin provider before the source disconnects.
+
+        Progress is announced as a PROVIDER_EVENT for `<provider_instance>/keep_library`
+        with `playlists_copied` and `playlists_total`, before each playlist is read and
+        once all are read.
+
+        :param provider_instance: The instance id of the music source being removed.
+        """
         rows = await self.mass.music.database.get_rows_from_query(
             f"SELECT p.item_id, MIN(p.provider_item_id) AS provider_item_id "
             f"FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
@@ -658,23 +666,27 @@ class PlaylistController(MediaControllerBase[Playlist]):
             {"provider": provider_instance},
             limit=0,
         )
-        snapshots: list[tuple[Playlist, list[PlaylistItem]]] = []
+        to_copy: list[tuple[Playlist, str]] = []
         for row in rows:
             playlist = await self.get_library_item(row["item_id"])
-            if self._is_builtin_playlist(playlist):
-                continue
+            if not self._is_builtin_playlist(playlist):
+                to_copy.append((playlist, row["provider_item_id"]))
+        snapshots: list[tuple[Playlist, list[PlaylistItem]]] = []
+        for copied, (playlist, provider_item_id) in enumerate(to_copy):
+            self._signal_keep_library_progress(provider_instance, copied, len(to_copy))
             if self._playlist_provider(provider_instance, strict_provider_instance=True) is None:
                 raise ProviderUnavailableError(f"Cannot read playlists from {provider_instance}")
             items = [
                 media_item_to_playlist_item(track)
                 async for track in self.iter_tracks(
-                    row["provider_item_id"],
+                    provider_item_id,
                     provider_instance,
                     force_refresh=True,
                     strict_provider_instance=True,
                 )
             ]
             snapshots.append((playlist, items))
+        self._signal_keep_library_progress(provider_instance, len(to_copy), len(to_copy))
         if not snapshots:
             return
 
@@ -2642,3 +2654,15 @@ class PlaylistController(MediaControllerBase[Playlist]):
     def _is_builtin_playlist(playlist: Playlist) -> bool:
         """Return whether the playlist is one Music Assistant keeps itself."""
         return any(x.provider_domain == "builtin" for x in playlist.provider_mappings)
+
+    def _signal_keep_library_progress(
+        self, provider_instance: str, copied: int, total: int
+    ) -> None:
+        """Announce how many saved playlists of a source being removed have been read."""
+        # counts only: the event reaches every connected client, and playlist names of a
+        # private source are not for everyone
+        self.mass.signal_event(
+            EventType.PROVIDER_EVENT,
+            object_id=f"{provider_instance}/keep_library",
+            data={"playlists_copied": copied, "playlists_total": total},
+        )

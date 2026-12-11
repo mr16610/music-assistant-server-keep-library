@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 from music_assistant_models.access import ProviderAccess
 from music_assistant_models.enums import (
+    EventType,
     ExternalID,
     ImageType,
     MediaType,
@@ -285,12 +286,28 @@ async def test_keep_source_library_converts_playlist_before_disconnect(
             side_effect=lambda *args, **_kwargs: builtin if args[0] == "builtin" else None,
         ),
         patch.object(mass.webserver.auth, "cleanup_user_shortcuts", new_callable=AsyncMock),
+        patch.object(mass, "signal_event", wraps=mass.signal_event) as signal_event,
     ):
         if unreadable:
             with pytest.raises(ProviderUnavailableError):
                 await mass.config.remove_provider_config(source, keep_library=True)
         else:
             await mass.config.remove_provider_config(source, keep_library=mode != "discard")
+
+    progress = [
+        call.kwargs["data"]
+        for call in signal_event.call_args_list
+        if call.args
+        and call.args[0] == EventType.PROVIDER_EVENT
+        and call.kwargs.get("object_id") == f"{source}/keep_library"
+    ]
+    expected = {
+        "keep": [(0, 1), (1, 1)],
+        "empty": [(0, 1), (1, 1)],
+        "unreadable": [(0, 1)],
+        "discard": [],
+    }[mode]
+    assert [(p["playlists_copied"], p["playlists_total"]) for p in progress] == expected
 
     if mode == "discard":
         assert mass.config.get(config_key) is None
