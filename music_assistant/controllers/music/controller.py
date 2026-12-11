@@ -452,6 +452,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self.bookmarks = BookmarksController(self.mass)
         self._database: DatabaseConnection | None = None
         self._sync_lock = asyncio.Lock()
+        # the music sources removed while this server runs: a background job that loaded an
+        # item before the removal must not link the item to one of them again
+        self._removed_provider_instances: set[str] = set()
         # a sync ran that MUSIC_SYNC_COMPLETED has not announced yet
         self._sync_completion_pending = False
         self.manifest.name = "Music controller"
@@ -570,6 +573,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 task_id=f"restore_album_matches_{provider.instance_id}",
                 task_name="restore_album_matches",
             )
+
+    def is_removed_provider_instance(self, provider_instance: str) -> bool:
+        """
+        Return whether a music source was removed while this server runs.
+
+        :param provider_instance: The provider instance id.
+        """
+        return provider_instance in self._removed_provider_instances
 
     async def on_provider_unload(self, provider: MusicProvider) -> None:
         """
@@ -2813,6 +2824,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
 
     async def cleanup_provider(self, provider_instance: str) -> None:
         """Cleanup provider records from the database."""
+        self._removed_provider_instances.add(provider_instance)
         deleted_providers = self.mass.config.get_raw_core_config_value(
             self.domain, CONF_DELETED_PROVIDERS, []
         )
@@ -2872,51 +2884,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             "Removing provider %s from library, this can take a a while...",
             provider_instance,
         )
-        errors = 0
-        # suppress the per-item MEDIA_ITEM_UPDATED events during this bulk removal so we
-        # don't flood subscribers; they refresh once via the PROVIDERS_UPDATED event
-        token = SUPPRESS_MEDIA_ITEM_UPDATES.set(True)
-        removal_token = REMOVING_PROVIDER.set(True)
-        try:
-            for ctrl in (
-                # order is important here to recursively cleanup bottom up
-                self.mass.music.radio,
-                self.mass.music.playlists,
-                self.mass.music.tracks,
-                self.mass.music.albums,
-                self.mass.music.artists,
-                self.mass.music.podcasts,
-                self.mass.music.audiobooks,
-                # run main controllers twice to rule out relations
-                self.mass.music.tracks,
-                self.mass.music.albums,
-                self.mass.music.artists,
-            ):
-                query = (
-                    f"SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
-                    "WHERE media_type = :media_type "
-                    "AND provider_instance = :provider_instance"
-                )
-                params = {
-                    "media_type": ctrl.media_type.value,
-                    "provider_instance": provider_instance,
-                }
-                for db_row in await self.database.get_rows_from_query(query, params, limit=100000):
-                    try:
-                        await ctrl.remove_provider_mappings(db_row["item_id"], provider_instance)
-                    except Exception as err:
-                        # we dont want the whole removal process to stall on one item
-                        # so in case of an unexpected error, we log and move on.
-                        self.logger.warning(
-                            "Error while removing %s: %s",
-                            db_row["item_id"],
-                            str(err),
-                            exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
-                        )
-                        errors += 1
-        finally:
-            REMOVING_PROVIDER.reset(removal_token)
-            SUPPRESS_MEDIA_ITEM_UPDATES.reset(token)
+        errors = await self._remove_provider_mappings_from_library(provider_instance)
 
         # remove all orphaned items (not in provider mappings table anymore)
         query = (
@@ -4943,8 +4911,104 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             for mapping in item.provider_mappings
         )
 
+    async def _remove_provider_mappings_from_library(self, provider_instance: str) -> int:
+        """
+        Remove every library mapping of a provider instance, bottom up.
+
+        Items left without a mapping go as on any mapping removal; retained ones stay.
+
+        :param provider_instance: The provider instance id.
+        :return: The number of items whose mapping could not be removed.
+        """
+        errors = 0
+        # suppress the per-item MEDIA_ITEM_UPDATED events during this bulk removal so we
+        # don't flood subscribers; they refresh once via the PROVIDERS_UPDATED event
+        token = SUPPRESS_MEDIA_ITEM_UPDATES.set(True)
+        removal_token = REMOVING_PROVIDER.set(True)
+        try:
+            for ctrl in (
+                # order is important here to recursively cleanup bottom up
+                self.mass.music.radio,
+                self.mass.music.playlists,
+                self.mass.music.tracks,
+                self.mass.music.albums,
+                self.mass.music.artists,
+                self.mass.music.podcasts,
+                self.mass.music.audiobooks,
+                # run main controllers twice to rule out relations
+                self.mass.music.tracks,
+                self.mass.music.albums,
+                self.mass.music.artists,
+            ):
+                query = (
+                    f"SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+                    "WHERE media_type = :media_type "
+                    "AND provider_instance = :provider_instance"
+                )
+                params = {
+                    "media_type": ctrl.media_type.value,
+                    "provider_instance": provider_instance,
+                }
+                for db_row in await self.database.get_rows_from_query(query, params, limit=100000):
+                    try:
+                        await ctrl.remove_provider_mappings(db_row["item_id"], provider_instance)
+                    except Exception as err:
+                        # we dont want the whole removal process to stall on one item
+                        # so in case of an unexpected error, we log and move on.
+                        self.logger.warning(
+                            "Error while removing %s: %s",
+                            db_row["item_id"],
+                            str(err),
+                            exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
+                        )
+                        errors += 1
+        finally:
+            REMOVING_PROVIDER.reset(removal_token)
+            SUPPRESS_MEDIA_ITEM_UPDATES.reset(token)
+        return errors
+
+    async def _repair_removed_source_links(self, provider_domain: str) -> None:
+        """
+        Turn the links of library items to deleted accounts of a music service into lost links.
+
+        A background job that loaded an item before its source was removed could store the
+        item's link to that source again after the removal. Such a link, of an account that
+        has no settings anymore and is not waiting for its removal to finish, is removed as
+        the removal would have: a retained album keeps the album id as a lost link, so it is
+        linked again by the service's restore.
+
+        :param provider_domain: The domain of the music service that has just loaded.
+        """
+        pending: set[str] = set(
+            self.mass.config.get_raw_core_config_value(self.domain, CONF_DELETED_PROVIDERS, [])
+        )
+        rows = await self.database.get_rows_from_query(
+            f"SELECT DISTINCT provider_instance FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE provider_domain = :provider_domain",
+            {"provider_domain": provider_domain},
+            limit=0,
+        )
+        for row in rows:
+            instance = row["provider_instance"]
+            if instance in pending or self.mass.config.get(f"{CONF_PROVIDERS}/{instance}"):
+                continue
+            self.logger.info("Removing the links of deleted music source %s", instance)
+            await self.database.execute_write(
+                f"INSERT OR IGNORE INTO {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+                "(media_type, item_id, provider_domain, provider_item_id) "
+                "SELECT DISTINCT p.media_type, p.item_id, p.provider_domain, p.provider_item_id "
+                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
+                f"JOIN {DB_TABLE_LIBRARY_RETENTION} r "
+                "ON r.media_type = p.media_type AND r.item_id = p.item_id "
+                "WHERE p.media_type = 'album' AND p.provider_instance = :provider_instance",
+                {"provider_instance": instance},
+            )
+            self._removed_provider_instances.add(instance)
+            await self._remove_provider_mappings_from_library(instance)
+
     async def _restore_album_matches(self, provider: MusicProvider) -> None:
         """Link kept albums again to the music service of a provider that has just loaded."""
+        await self._repair_removed_source_links(provider.domain)
         await self.albums.restore_lost_mappings(provider)
         if provider.domain == "tidal":
             await self.albums.restore_tidal_matches(provider)

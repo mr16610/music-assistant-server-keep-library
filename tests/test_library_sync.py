@@ -886,6 +886,7 @@ def mock_controller() -> Mock:
     ctrl.mass = Mock()
     ctrl.mass.music.database.delete = AsyncMock()
     ctrl.mass.music.database.upsert_many = AsyncMock()
+    ctrl.mass.music.is_removed_provider_instance = Mock(return_value=False)
     ctrl.set_provider_mappings = MediaControllerBase.set_provider_mappings.__get__(ctrl)
     return ctrl
 

@@ -2177,9 +2177,28 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
         An empty set of mappings never clears the stored rows: an item without any
         mapping can not be played or resolved. A mapping another library item holds
-        stays with that item: only a library merge moves mappings between items.
+        stays with that item: only a library merge moves mappings between items. A
+        mapping of a music source removed while the server runs is never stored.
         """
         db_id = int(item_id)  # ensure integer
+        provider_mappings = list(provider_mappings)
+        # a background job can still hold a copy of the item it loaded before one of its
+        # sources was removed; that removed source is not linked again
+        removed = [
+            mapping
+            for mapping in provider_mappings
+            if self.mass.music.is_removed_provider_instance(mapping.provider_instance)
+        ]
+        if removed:
+            self.logger.debug(
+                "Skipped %s provider mapping(s) of a removed music source for %s item id %s",
+                len(removed),
+                self.media_type.value,
+                db_id,
+            )
+            provider_mappings = [mapping for mapping in provider_mappings if mapping not in removed]
+            if not provider_mappings:
+                return
         prov_map_objs: list[dict[str, Any]] = []
         for provider_mapping in provider_mappings:
             prov_map_obj = {

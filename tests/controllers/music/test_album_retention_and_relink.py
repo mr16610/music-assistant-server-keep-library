@@ -34,6 +34,7 @@ from music_assistant.constants import (
     DB_TABLE_LIBRARY_RETENTION,
     DB_TABLE_LOST_PROVIDER_MAPPINGS,
 )
+from music_assistant.controllers.music.constants import CONF_DELETED_PROVIDERS
 from music_assistant.controllers.music.migrations import _migrate_library_retention
 from music_assistant.helpers.playlists import parse_m3u
 from music_assistant.mass import MusicAssistant
@@ -1080,3 +1081,88 @@ async def test_any_returning_service_links_its_kept_albums_on_load(mass: MusicAs
 
     album = await mass.music.albums.get_library_item(saved.item_id)
     assert {mapping.provider_instance for mapping in album.provider_mappings} == {new_instance}
+
+
+async def test_a_stale_copy_does_not_link_a_removed_source_again(mass: MusicAssistant) -> None:
+    """A background job writing back an album it loaded before the removal adds no dead link."""
+    saved = await mass.music.albums.add_item_to_library(
+        _make_album("tidal-release", TIDAL_INSTANCE, "tidal", "Reckless", "Bryan Adams")
+    )
+    stale = await mass.music.albums.get_library_item(saved.item_id)
+
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    await mass.music.albums.update_item_in_library(stale.item_id, stale)
+
+    album = await mass.music.albums.get_library_item(saved.item_id)
+    assert not album.provider_mappings
+    assert await _lost_links(mass) == {(int(saved.item_id), "tidal", "tidal-release")}
+
+
+async def test_links_to_deleted_accounts_are_repaired_when_the_service_loads(
+    mass: MusicAssistant,
+) -> None:
+    """Dead links become lost links and are relinked; pending and configured accounts stay."""
+    dead, pending, configured = "tidal--Deleted", "tidal--Pending", "tidal--NotLoaded"
+    mass.config.set(
+        f"{CONF_PROVIDERS}/{configured}", {"domain": "tidal", "type": ProviderType.MUSIC.value}
+    )
+    mass.config.set_raw_core_config_value("music", CONF_DELETED_PROVIDERS, [pending])
+    kept = await mass.music.albums.add_item_to_library(
+        _make_album("kept-release", dead, "tidal", "Reckless", "Bryan Adams")
+    )
+    await mass.music.albums.retain_item(int(kept.item_id), source="provider_removed")
+    both = await mass.music.albums.add_item_to_library(
+        _make_album("both-release", dead, "tidal", "The Wall", "Pink Floyd")
+    )
+    await mass.music.albums.add_provider_mappings(
+        both.item_id,
+        [
+            ProviderMapping(
+                item_id="spotify-wall",
+                provider_domain="spotify",
+                provider_instance=SPOTIFY_INSTANCE,
+                available=True,
+            )
+        ],
+    )
+    await mass.music.albums.retain_item(int(both.item_id), source="provider_removed")
+    cached = await mass.music.albums.add_item_to_library(
+        _make_album("cached-release", dead, "tidal", "Cached", "Other", in_library=False)
+    )
+    waiting = await mass.music.albums.add_item_to_library(
+        _make_album("pending-release", pending, "tidal", "Pending", "Other")
+    )
+    idle = await mass.music.albums.add_item_to_library(
+        _make_album("idle-release", configured, "tidal", "Idle", "Other")
+    )
+    tidal = _make_fake_streaming_provider(
+        NEW_TIDAL_INSTANCE,
+        "tidal",
+        "Tidal",
+        [
+            _make_album("kept-release", NEW_TIDAL_INSTANCE, "tidal", "Reckless", "Bryan Adams"),
+            _make_album("both-release", NEW_TIDAL_INSTANCE, "tidal", "The Wall", "Pink Floyd"),
+        ],
+    )
+    tidal.initialized = asyncio.Event()
+    tidal.initialized.set()
+    tidal.unloading = False
+
+    await mass.music._restore_album_matches(tidal)
+
+    def instances(album: Album) -> set[str]:
+        return {mapping.provider_instance for mapping in album.provider_mappings}
+
+    assert instances(await mass.music.albums.get_library_item(kept.item_id)) == {NEW_TIDAL_INSTANCE}
+    assert instances(await mass.music.albums.get_library_item(both.item_id)) == {
+        SPOTIFY_INSTANCE,
+        NEW_TIDAL_INSTANCE,
+    }
+    with pytest.raises(MediaNotFoundError):
+        await mass.music.albums.get_library_item(cached.item_id)
+    assert instances(await mass.music.albums.get_library_item(waiting.item_id)) == {pending}
+    assert instances(await mass.music.albums.get_library_item(idle.item_id)) == {configured}
+    assert await _lost_links(mass) == set()
+    # a job still holding a copy with the dead link does not bring it back
+    await mass.music.albums.update_item_in_library(kept.item_id, kept)
+    assert dead not in instances(await mass.music.albums.get_library_item(kept.item_id))
