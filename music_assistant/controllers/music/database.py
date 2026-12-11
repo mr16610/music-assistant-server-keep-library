@@ -139,11 +139,12 @@ class MusicDatabaseSetupMixin:
             f"AND m.provider_item_id = {DB_TABLE_MEDIA_PROGRESS}.podcast_item_id "
             "AND m.in_library = 1))",
         )
-        # db tables cleanup
+        # db tables cleanup; tracks go first, so an album or artist that only a removed track
+        # pointed to goes in the same run
         for ctrl in (
+            self.tracks,
             self.albums,
             self.artists,
-            self.tracks,
             self.playlists,
             self.radio,
             self.podcasts,
@@ -156,8 +157,8 @@ class MusicDatabaseSetupMixin:
                 f"AND media_type = '{ctrl.media_type}'"
             )
             await self.database.delete_where_query(DB_TABLE_PROVIDER_MAPPINGS, query)
-            # Orphaned db items (never delete retained items or artists/tracks still
-            # referenced by a retained album)
+            # Orphaned db items (never delete retained items, artists/tracks still
+            # referenced by a retained album, or albums/artists of tracks and albums that stay)
             retained_guard = (
                 f"AND item_id not in (SELECT item_id FROM {DB_TABLE_LIBRARY_RETENTION} "
                 f"WHERE media_type = '{ctrl.media_type}')"
@@ -165,8 +166,14 @@ class MusicDatabaseSetupMixin:
             if ctrl.media_type.value == "artist":
                 retained_guard += (
                     f" AND item_id not in (SELECT aa.artist_id FROM {DB_TABLE_ALBUM_ARTISTS} aa "
-                    f"JOIN {DB_TABLE_LIBRARY_RETENTION} lr "
-                    "ON lr.media_type = 'album' AND lr.item_id = aa.album_id)"
+                    f"JOIN {DB_TABLE_ALBUMS} a ON a.item_id = aa.album_id)"
+                    f" AND item_id not in (SELECT ta.artist_id FROM {DB_TABLE_TRACK_ARTISTS} ta "
+                    f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = ta.track_id)"
+                )
+            elif ctrl.media_type.value == "album":
+                retained_guard += (
+                    f" AND item_id not in (SELECT at.album_id FROM {DB_TABLE_ALBUM_TRACKS} at "
+                    f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = at.track_id)"
                 )
             elif ctrl.media_type.value == "track":
                 retained_guard += (

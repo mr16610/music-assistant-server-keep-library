@@ -207,7 +207,8 @@ async def test_source_removal_choice_preserves_shared_tracks(
     ):
         listed = {entry.item_id for entry in await controller.library_items()}
         assert (item.item_id in listed) == keep
-        if keep:
+        if keep or controller is not mass.music.tracks:
+            # the album and artist also stay for the shared track, unlisted when discarded
             retained = await controller.get_library_item(item.item_id)
             assert not retained.available
             assert not retained.provider_mappings
@@ -220,6 +221,144 @@ async def test_source_removal_choice_preserves_shared_tracks(
     }
     shared = await mass.music.tracks.get_library_item(shared_track.item_id)
     assert {mapping.provider_instance for mapping in shared.provider_mappings} == {APPLE_INSTANCE}
+    assert shared.album is not None
+    assert shared.album.name == "Saved album"
+    assert [a.name for a in shared.artists] == ["Saved artist"]
+
+
+def _make_track(
+    item_id: str,
+    name: str,
+    album: Album,
+    artists: list[Artist],
+    mappings: list[tuple[str, str, bool]],
+) -> Track:
+    """
+    Build a synthetic provider Track.
+
+    :param item_id: The provider item id, used for every mapping.
+    :param name: The track name.
+    :param album: The track's album.
+    :param artists: The track's artists.
+    :param mappings: (provider_instance, provider_domain, in_library) of each mapping.
+    """
+    return Track(
+        item_id=item_id,
+        provider=mappings[0][0],
+        name=name,
+        artists=UniqueList(artists),
+        album=album,
+        provider_mappings={
+            ProviderMapping(
+                item_id=item_id,
+                provider_instance=instance,
+                provider_domain=domain,
+                in_library=in_library,
+            )
+            for instance, domain, in_library in mappings
+        },
+    )
+
+
+async def _dangling_relations(mass: MusicAssistant) -> int:
+    """Return the number of track relations that point to a deleted album or artist."""
+    return await mass.music.database.get_count_from_query(
+        "SELECT 1 FROM track_artists WHERE artist_id NOT IN (SELECT item_id FROM artists) "
+        "UNION ALL SELECT 1 FROM album_tracks WHERE album_id NOT IN (SELECT item_id FROM albums)"
+    )
+
+
+@pytest.mark.parametrize("keep", [True, False])
+async def test_removing_a_source_keeps_the_albums_and_artists_of_tracks_that_stay(
+    mass: MusicAssistant, keep: bool
+) -> None:
+    """A track that stays after its source is removed keeps its album and all its artists."""
+    source = (SPOTIFY_INSTANCE, "spotify", True)
+    kept_album = _make_album("kept-album", SPOTIFY_INSTANCE, "spotify", "Kept", "Album artist")
+    guest = _make_album("unused", SPOTIFY_INSTANCE, "spotify", "Unused", "Guest artist").artists[0]
+    await mass.music.albums.add_item_to_library(kept_album)
+    duet = await mass.music.tracks.add_item_to_library(
+        _make_track("duet", "Duet", kept_album, [kept_album.artists[0], guest], [source])
+    )
+    single = _make_album(
+        "single", SPOTIFY_INSTANCE, "spotify", "Single", "Single artist", in_library=False
+    )
+    elsewhere = await mass.music.tracks.add_item_to_library(
+        _make_track(
+            "elsewhere",
+            "Also on Apple Music",
+            single,
+            list(single.artists),
+            [source, (APPLE_INSTANCE, "apple_music", False)],
+        )
+    )
+    gone_album = _make_album(
+        "gone", SPOTIFY_INSTANCE, "spotify", "Gone", "Gone artist", in_library=False
+    )
+    gone = await mass.music.tracks.add_item_to_library(
+        _make_track(
+            "gone",
+            "Gone",
+            gone_album,
+            list(gone_album.artists),
+            [(SPOTIFY_INSTANCE, "spotify", False)],
+        )
+    )
+    assert gone.album is not None
+
+    await _remove_source(mass, SPOTIFY_INSTANCE, "spotify", keep)
+    assert await _dangling_relations(mass) == 0
+    await mass.music._cleanup_database()
+
+    stayed = [(elsewhere, "Single", ["Single artist"])]
+    if keep:
+        stayed.append((duet, "Kept", ["Album artist", "Guest artist"]))
+    for track, album_name, artist_names in stayed:
+        library_track = await mass.music.tracks.get_library_item(track.item_id)
+        assert library_track.album is not None
+        assert library_track.album.name == album_name
+        assert [a.name for a in library_track.artists] == artist_names
+    # the album and artist of the track that stays elsewhere are not added to the library
+    assert "Single" not in {a.name for a in await mass.music.albums.library_items()}
+    assert "Single artist" not in {a.name for a in await mass.music.artists.library_items()}
+    # a track that was not saved goes, and so do the album and artist only it used
+    with pytest.raises(MediaNotFoundError):
+        await mass.music.tracks.get_library_item(gone.item_id)
+    with pytest.raises(MediaNotFoundError):
+        await mass.music.albums.get_library_item(gone.album.item_id)
+    with pytest.raises(MediaNotFoundError):
+        await mass.music.artists.get_library_item(gone.artists[0].item_id)
+
+
+async def test_database_cleanup_removes_albums_and_artists_once_their_tracks_are_gone(
+    mass: MusicAssistant,
+) -> None:
+    """An album and artist kept only for a track go in the cleanup that removes the track."""
+    single = _make_album(
+        "single", SPOTIFY_INSTANCE, "spotify", "Single", "Single artist", in_library=False
+    )
+    track = await mass.music.tracks.add_item_to_library(
+        _make_track(
+            "track",
+            "Track",
+            single,
+            list(single.artists),
+            [(SPOTIFY_INSTANCE, "spotify", False), (APPLE_INSTANCE, "apple_music", False)],
+        )
+    )
+    assert track.album is not None
+    await _remove_source(mass, SPOTIFY_INSTANCE, "spotify", True)
+    await mass.music.database.delete("provider_mappings", {"media_type": "track"})
+
+    await mass.music._cleanup_database()
+
+    for item_id, controller in (
+        (track.item_id, mass.music.tracks),
+        (track.album.item_id, mass.music.albums),
+        (track.artists[0].item_id, mass.music.artists),
+    ):
+        with pytest.raises(MediaNotFoundError):
+            await controller.get_library_item(item_id)
 
 
 @pytest.mark.parametrize("mode", ["keep", "empty", "unreadable", "discard"])

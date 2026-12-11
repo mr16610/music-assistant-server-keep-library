@@ -61,6 +61,7 @@ from music_assistant_models.media_items import (
 from music_assistant.constants import (
     DB_TABLE_ALBUM_ARTISTS,
     DB_TABLE_ALBUM_TRACKS,
+    DB_TABLE_ALBUMS,
     DB_TABLE_AUDIOBOOK_ARTISTS,
     DB_TABLE_EXTERNAL_ID_LOOKUP,
     DB_TABLE_FAVORITES,
@@ -74,6 +75,7 @@ from music_assistant.constants import (
     DB_TABLE_RELINK_OPERATIONS,
     DB_TABLE_RELINK_REJECTIONS,
     DB_TABLE_TRACK_ARTISTS,
+    DB_TABLE_TRACKS,
     EXTERNAL_ID_PROVIDER,
     MASS_LOGGER_NAME,
 )
@@ -1835,7 +1837,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             if not (x.provider_instance == provider_instance_id and x.item_id == provider_item_id)
         }
         if not remaining_mappings:
-            if not await self.is_retained(db_id):
+            if not await self.is_retained(db_id) and not await self._is_needed_by_kept_items(db_id):
                 # this was the last mapping, so remove the entire library item, which also
                 # clears its provider mapping rows. Dropping those rows up front would leave
                 # the item behind without any mappings if the removal itself fails.
@@ -1948,7 +1950,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             x for x in library_item.provider_mappings if x.provider_instance != provider_instance_id
         }
         if not remaining_mappings:
-            if not await self.is_retained(db_id):
+            if not await self.is_retained(db_id) and not await self._is_needed_by_kept_items(db_id):
                 # these were the last mappings, so remove the entire library item, which also
                 # clears its provider mapping rows. Dropping those rows up front would leave
                 # the item behind without any mappings if the removal itself fails.
@@ -4773,6 +4775,38 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """Drop the relations of a merged media item once the target holds them."""
         for table, item_column in self._library_item_relations():
             await self.mass.music.database.delete(table, {item_column: source_id})
+
+    async def _is_needed_by_kept_items(self, db_id: int) -> bool:
+        """
+        Return whether a music source removal must keep this item for the items that stay.
+
+        An album or artist that loses its last mapping while a source is removed stays as long
+        as a track or album that stays points to it, so that item keeps its album and artist
+        names. Staying does not put it in the library.
+
+        :param db_id: The library (database) id of the item.
+        """
+        if not REMOVING_PROVIDER.get():
+            # elsewhere the removal of an album or artist also removes its tracks and albums
+            return False
+        if self.media_type == MediaType.ALBUM:
+            query = (
+                f"SELECT 1 FROM {DB_TABLE_ALBUM_TRACKS} at "
+                f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = at.track_id "
+                "WHERE at.album_id = :item_id"
+            )
+        elif self.media_type == MediaType.ARTIST:
+            query = (
+                f"SELECT 1 FROM {DB_TABLE_TRACK_ARTISTS} ta "
+                f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = ta.track_id "
+                "WHERE ta.artist_id = :item_id "
+                f"UNION ALL SELECT 1 FROM {DB_TABLE_ALBUM_ARTISTS} aa "
+                f"JOIN {DB_TABLE_ALBUMS} a ON a.item_id = aa.album_id "
+                "WHERE aa.artist_id = :item_id"
+            )
+        else:
+            return False
+        return await self.mass.music.database.get_count_from_query(query, {"item_id": db_id}) > 0
 
     def _library_item_relations(self) -> tuple[tuple[str, str], ...]:
         """Return the (table, column) pairs holding relations to this controller's items."""
