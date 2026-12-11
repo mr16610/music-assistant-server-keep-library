@@ -35,6 +35,7 @@ from music_assistant.constants import (
     DB_TABLE_GENRES,
     DB_TABLE_LEGACY_PLAYLOG,
     DB_TABLE_LIBRARY_RETENTION,
+    DB_TABLE_LOST_PROVIDER_MAPPINGS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PLAYLISTS,
@@ -222,6 +223,7 @@ class MusicDatabaseSetupMixin:
             (DB_TABLE_AUDIOBOOK_ARTISTS, "audiobook_id", DB_TABLE_AUDIOBOOKS),
             (DB_TABLE_TRACK_ARTISTS, "artist_id", DB_TABLE_ARTISTS),
             (DB_TABLE_TRACK_ARTISTS, "track_id", DB_TABLE_TRACKS),
+            (DB_TABLE_LOST_PROVIDER_MAPPINGS, "item_id", DB_TABLE_ALBUMS),
         ):
             await self.database.delete_where_query(
                 table, f"{column} not in (SELECT item_id from {parent_table})"
@@ -640,6 +642,18 @@ class MusicDatabaseSetupMixin:
             [source] TEXT NOT NULL DEFAULT 'library',
             [timestamp_added] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
             PRIMARY KEY(media_type, item_id)
+            );"""
+        )
+        # the music service links a kept album lost when its source was removed, so the album
+        # can be linked again when that service returns under any account
+        await self.database.execute(
+            f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_LOST_PROVIDER_MAPPINGS}(
+            [media_type] TEXT NOT NULL,
+            [item_id] INTEGER NOT NULL,
+            [provider_domain] TEXT NOT NULL,
+            [provider_item_id] TEXT NOT NULL,
+            [timestamp_created] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+            PRIMARY KEY(media_type, item_id, provider_domain, provider_item_id)
             );"""
         )
         await self.database.execute(

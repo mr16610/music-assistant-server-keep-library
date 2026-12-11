@@ -67,6 +67,7 @@ from music_assistant.constants import (
     DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
     DB_TABLE_LIBRARY_RETENTION,
+    DB_TABLE_LOST_PROVIDER_MAPPINGS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
@@ -596,6 +597,10 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
         await self.mass.music.database.delete(
             DB_TABLE_RELINK_REJECTIONS,
+            {"media_type": self.media_type.value, "item_id": db_id},
+        )
+        await self.mass.music.database.delete(
+            DB_TABLE_LOST_PROVIDER_MAPPINGS,
             {"media_type": self.media_type.value, "item_id": db_id},
         )
         # NOTE: this does not delete any references to this item in other records,

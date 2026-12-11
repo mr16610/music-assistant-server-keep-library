@@ -333,6 +333,7 @@ DB_TABLE_GENRE_MEDIA_ITEM_MAPPING: Final[str] = "genre_media_item_mapping"
 DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION: Final[str] = "genre_media_item_exclusion"
 DB_TABLE_FAVORITES: Final[str] = "favorites"
 DB_TABLE_LIBRARY_RETENTION: Final[str] = "library_retention"
+DB_TABLE_LOST_PROVIDER_MAPPINGS: Final[str] = "lost_provider_mappings"
 DB_TABLE_RELINK_OPERATIONS: Final[str] = "relink_operations"
 DB_TABLE_RELINK_REJECTIONS: Final[str] = "relink_rejections"
 

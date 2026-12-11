@@ -47,6 +47,7 @@ from music_assistant.constants import (
     DB_TABLE_ALBUM_ARTISTS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
+    DB_TABLE_LOST_PROVIDER_MAPPINGS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_RELINK_OPERATIONS,
     DB_TABLE_RELINK_REJECTIONS,
@@ -995,6 +996,48 @@ class AlbumsController(MediaControllerBase[Album]):
                 except PROVIDER_FETCH_ERRORS as err:
                     # A provider failure is not evidence that these releases are absent.
                     self.logger.debug("Tidal album restoration paused: %s", type(err).__name__)
+                    return
+
+    async def restore_lost_mappings(self, provider: MusicProvider) -> None:
+        """
+        Link kept albums again to the album they had on this provider's music service.
+
+        An album kept when its music source was removed remembers the album it was linked to
+        on that service. When an account of the same service loads, that album is looked up
+        by its id and, while the service can play it, linked again as a playback source
+        outside that account's own library. The link can be undone like any other match.
+
+        :param provider: The music provider that has just loaded.
+        """
+        if (
+            not provider.is_streaming_provider
+            or MediaType.ALBUM not in provider.supported_media_types
+        ):
+            return
+        await provider.initialized.wait()
+        last_row_id = 0
+        while True:
+            rows = await self.mass.music.database.get_rows_from_query(
+                f"SELECT rowid AS row_id, item_id, provider_item_id "
+                f"FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+                "WHERE media_type = 'album' AND provider_domain = :provider_domain "
+                "AND rowid > :last_row_id ORDER BY rowid",
+                {"provider_domain": provider.domain, "last_row_id": last_row_id},
+                limit=_RESTORE_MATCH_BATCH_SIZE,
+            )
+            if not rows:
+                return
+            for row in rows:
+                if not provider.available or provider.unloading:
+                    return
+                last_row_id = row["row_id"]
+                try:
+                    await self._restore_lost_album(
+                        row["item_id"], row["provider_item_id"], provider
+                    )
+                except PROVIDER_FETCH_ERRORS as err:
+                    # A provider failure is not evidence that the album is gone.
+                    self.logger.debug("Restoring lost album links paused: %s", type(err).__name__)
                     return
 
     async def match_candidate_providers(self, db_id: str | int) -> list[dict[str, str]]:
@@ -2156,6 +2199,75 @@ class AlbumsController(MediaControllerBase[Album]):
                 evidence="source_returned",
             )
             await invalidate_listings(self.mass, album)
+
+    async def _restore_lost_album(
+        self, db_id: int, provider_item_id: str, provider: MusicProvider
+    ) -> None:
+        """Link a kept album to the album it lost on the provider's music service, if still there."""
+        try:
+            album = await self.get_library_item(db_id)
+        except MediaNotFoundError:
+            await self._forget_lost_mappings(db_id, provider.domain)
+            return
+        if any(mapping.provider_domain == provider.domain for mapping in album.provider_mappings):
+            await self._forget_lost_mappings(db_id, provider.domain)
+            return
+        if any(
+            item_id == provider_item_id
+            and (instance_id == provider.domain or instance_id.startswith(f"{provider.domain}--"))
+            for instance_id, item_id in await self._get_rejected_candidates(db_id)
+        ):
+            await self._forget_lost_mappings(db_id, provider.domain, provider_item_id)
+            return
+        try:
+            prov_album = await provider.get_album(provider_item_id)
+        except MediaNotFoundError:
+            await self._forget_lost_mappings(db_id, provider.domain, provider_item_id)
+            return
+        copies = [
+            replace(mapping, in_library=False)
+            for mapping in prov_album.provider_mappings
+            if mapping.available and mapping.provider_instance == provider.instance_id
+        ]
+        # an album the service can not play now is looked up again when it next loads
+        if not copies or provider.unloading or not provider.available:
+            return
+        album = await self.get_library_item(db_id)
+        if any(mapping.provider_domain == provider.domain for mapping in album.provider_mappings):
+            await self._forget_lost_mappings(db_id, provider.domain)
+            return
+        added = await self.add_unclaimed_provider_mappings(db_id, copies, include_siblings=False)
+        await self._forget_lost_mappings(db_id, provider.domain)
+        if not added:
+            # another library album holds this release; the two are never merged
+            return
+        await self._save_relink_operation(
+            db_id,
+            provider.domain,
+            provider.instance_id,
+            provider_item_id,
+            added,
+            evidence="source_returned",
+        )
+        updated = await self.get_library_item(db_id)
+        await invalidate_listings(self.mass, updated)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
+
+    async def _forget_lost_mappings(
+        self, db_id: int, provider_domain: str, provider_item_id: str | None = None
+    ) -> None:
+        """Forget the lost links of a kept album on a music service, or only the one given."""
+        await self.mass.music.database.execute_write(
+            f"DELETE FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} WHERE media_type = :media_type "
+            "AND item_id = :item_id AND provider_domain = :provider_domain "
+            "AND (:provider_item_id IS NULL OR provider_item_id = :provider_item_id)",
+            {
+                "media_type": MediaType.ALBUM.value,
+                "item_id": db_id,
+                "provider_domain": provider_domain,
+                "provider_item_id": provider_item_id,
+            },
+        )
 
     async def _commit_relink_match(self, db_id: int, prov_album: Album, evidence: str) -> Album:
         """Record a relink operation and attach the provider album's mappings without overwrite."""

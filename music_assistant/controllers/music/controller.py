@@ -75,6 +75,7 @@ from music_assistant.constants import (
     DB_TABLE_ALBUMS,
     DB_TABLE_FAVORITES,
     DB_TABLE_LIBRARY_RETENTION,
+    DB_TABLE_LOST_PROVIDER_MAPPINGS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
@@ -563,11 +564,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
     async def on_provider_loaded(self, provider: MusicProvider) -> None:
         """Handle logic when a provider is loaded."""
         await self.schedule_provider_sync(provider.instance_id)
-        if provider.domain == "tidal":
+        if provider.is_streaming_provider and MediaType.ALBUM in provider.supported_media_types:
             self.mass.create_task(
-                self.albums.restore_tidal_matches(provider),
+                self._restore_album_matches(provider),
                 task_id=f"restore_album_matches_{provider.instance_id}",
-                task_name="restore_tidal_album_matches",
+                task_name="restore_album_matches",
             )
 
     async def on_provider_unload(self, provider: MusicProvider) -> None:
@@ -577,8 +578,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         Sync tasks are unscheduled by MusicAssistant.unload_provider itself, which also
         decides whether their persisted state is kept (reload) or cleared (removal).
         """
-        if provider.domain == "tidal":
-            self.mass.cancel_task(f"restore_album_matches_{provider.instance_id}")
+        self.mass.cancel_task(f"restore_album_matches_{provider.instance_id}")
 
     async def check_provider_account(self, provider: MusicProvider) -> None:
         """
@@ -2853,6 +2853,18 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 f"FROM {DB_TABLE_FAVORITES} "
                 "WHERE media_type = 'album' AND favorite = 1",
             )
+            # a service's album ids hold for every account, so a kept album can be found
+            # again by the id it had here when the service returns under another account
+            await self.database.execute(
+                f"INSERT OR IGNORE INTO {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+                "(media_type, item_id, provider_domain, provider_item_id) "
+                "SELECT DISTINCT p.media_type, p.item_id, p.provider_domain, p.provider_item_id "
+                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
+                f"JOIN {DB_TABLE_LIBRARY_RETENTION} r "
+                "ON r.media_type = p.media_type AND r.item_id = p.item_id "
+                "WHERE p.media_type = 'album' AND p.provider_instance = :provider_instance",
+                {"provider_instance": provider_instance},
+            )
             await self.database.commit()
 
         # cleanup media items from db matched to deleted provider
@@ -4930,3 +4942,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             or playback_instance_for(self.mass, mapping.provider_instance, allowed) is not None
             for mapping in item.provider_mappings
         )
+
+    async def _restore_album_matches(self, provider: MusicProvider) -> None:
+        """Link kept albums again to the music service of a provider that has just loaded."""
+        await self.albums.restore_lost_mappings(provider)
+        if provider.domain == "tidal":
+            await self.albums.restore_tidal_matches(provider)
