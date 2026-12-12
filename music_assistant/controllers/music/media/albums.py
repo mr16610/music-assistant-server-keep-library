@@ -2210,7 +2210,7 @@ class AlbumsController(MediaControllerBase[Album]):
             await self._forget_lost_mappings(db_id, provider.domain)
             return
         if any(mapping.provider_domain == provider.domain for mapping in album.provider_mappings):
-            await self._forget_lost_mappings(db_id, provider.domain)
+            await self._finish_restored_album(album, provider_item_id, provider.domain)
             return
         if any(
             item_id == provider_item_id
@@ -2222,7 +2222,13 @@ class AlbumsController(MediaControllerBase[Album]):
         try:
             prov_album = await provider.get_album(provider_item_id)
         except MediaNotFoundError:
-            await self._forget_lost_mappings(db_id, provider.domain, provider_item_id)
+            # only this account can not find it: another account of the service, with another
+            # subscription or region, may still have the release, so the id is kept
+            self.logger.debug(
+                "Album %s is not found on %s, asking again at its next load",
+                provider_item_id,
+                provider.instance_id,
+            )
             return
         copies = [
             replace(mapping, in_library=False)
@@ -2234,13 +2240,15 @@ class AlbumsController(MediaControllerBase[Album]):
             return
         album = await self.get_library_item(db_id)
         if any(mapping.provider_domain == provider.domain for mapping in album.provider_mappings):
-            await self._forget_lost_mappings(db_id, provider.domain)
+            await self._finish_restored_album(album, provider_item_id, provider.domain)
             return
         added = await self.add_unclaimed_provider_mappings(db_id, copies, include_siblings=False)
-        await self._forget_lost_mappings(db_id, provider.domain)
         if not added:
             # another library album holds this release; the two are never merged
+            await self._forget_lost_mappings(db_id, provider.domain)
             return
+        # the stored id goes last: a restore cut short before its Undo record is written is
+        # finished by _finish_restored_album when the service loads again
         await self._save_relink_operation(
             db_id,
             provider.domain,
@@ -2249,9 +2257,67 @@ class AlbumsController(MediaControllerBase[Album]):
             added,
             evidence="source_returned",
         )
+        await self._forget_lost_mappings(db_id, provider.domain)
         updated = await self.get_library_item(db_id)
         await invalidate_listings(self.mass, updated)
         self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
+
+    async def _finish_restored_album(
+        self, album: Album, provider_item_id: str, provider_domain: str
+    ) -> None:
+        """
+        Forget the stored id of a kept album that is linked on the service again.
+
+        A link to the stored release itself, outside the account's library and without an
+        Undo record, is a restore that stopped before it wrote that record; the record is
+        written first, so the restored link can be undone like any other.
+
+        :param album: The library album.
+        :param provider_item_id: The album's stored id on the service.
+        :param provider_domain: The domain of the music service.
+        """
+        db_id = int(album.item_id)
+        restored = [
+            mapping
+            for mapping in album.provider_mappings
+            if mapping.provider_domain == provider_domain
+            and mapping.item_id == provider_item_id
+            and not mapping.in_library
+        ]
+        recorded = await self._mappings_with_undo_record(db_id) if restored else set()
+        unrecorded = [
+            mapping
+            for mapping in restored
+            if (mapping.provider_instance, mapping.item_id) not in recorded
+        ]
+        if unrecorded:
+            await self._save_relink_operation(
+                db_id,
+                provider_domain,
+                unrecorded[0].provider_instance,
+                provider_item_id,
+                unrecorded,
+                evidence="source_returned",
+            )
+        await self._forget_lost_mappings(db_id, provider_domain)
+
+    async def _mappings_with_undo_record(self, db_id: int) -> set[tuple[str, str]]:
+        """
+        Return the (provider_instance, item_id) links an active relink operation of an album added.
+
+        :param db_id: The library album id.
+        """
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT added_mappings FROM {DB_TABLE_RELINK_OPERATIONS} "
+            "WHERE media_type = :media_type AND item_id = :item_id AND undone = 0",
+            {"media_type": MediaType.ALBUM.value, "item_id": db_id},
+            limit=0,
+        )
+        return {
+            (mapping["provider_instance"], mapping["item_id"])
+            for row in rows
+            for mapping in json_loads(row["added_mappings"])
+        }
 
     async def _forget_lost_mappings(
         self, db_id: int, provider_domain: str, provider_item_id: str | None = None

@@ -1186,8 +1186,8 @@ async def test_kept_album_is_linked_again_when_its_service_returns(
         assert not (await mass.music.albums.get_library_item(album_id)).provider_mappings
         return
     assert not history
-    if case in ("unplayable", "unavailable"):
-        # the service may play it at its next load
+    if case in ("unplayable", "unavailable", "gone"):
+        # the service may play it at its next load, or another account may find it
         assert await _lost_links(mass) == {(album_id, "tidal", "tidal-release")}
     else:
         assert await _lost_links(mass) == set()
@@ -1202,6 +1202,136 @@ async def test_kept_album_is_linked_again_when_its_service_returns(
         assert (
             await mass.music.albums.get_library_item(claimed.item_id)
         ).provider_mappings == claimed.provider_mappings
+
+
+async def test_an_album_one_account_can_not_find_is_restored_by_another(
+    mass: MusicAssistant,
+) -> None:
+    """The stored id outlives an account that can not find the release."""
+    saved = await mass.music.albums.add_item_to_library(
+        _make_album("tidal-release", TIDAL_INSTANCE, "tidal", "Fear of Music", "Talking Heads")
+    )
+    album_id = int(saved.item_id)
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    other_account = "tidal--OtherRegion"
+    accounts = []
+    for instance, albums in (
+        (NEW_TIDAL_INSTANCE, []),
+        (
+            other_account,
+            [
+                _make_album(
+                    "tidal-release", other_account, "tidal", "Fear of Music", "Talking Heads"
+                )
+            ],
+        ),
+    ):
+        account = _make_fake_streaming_provider(instance, "tidal", "Tidal", albums)
+        account.initialized = asyncio.Event()
+        account.initialized.set()
+        account.unloading = False
+        accounts.append(account)
+
+    await mass.music.albums.restore_lost_mappings(accounts[0])
+    assert await _lost_links(mass) == {(album_id, "tidal", "tidal-release")}
+    assert not (await mass.music.albums.get_library_item(album_id)).provider_mappings
+
+    await mass.music.albums.restore_lost_mappings(accounts[1])
+    album = await mass.music.albums.get_library_item(album_id)
+    (mapping,) = album.provider_mappings
+    assert (mapping.provider_instance, mapping.item_id, mapping.in_library) == (
+        other_account,
+        "tidal-release",
+        False,
+    )
+    assert [e["evidence"] for e in await mass.music.albums.relink_history(album_id)] == [
+        "source_returned"
+    ]
+    assert await _lost_links(mass) == set()
+    accounts[0].search.assert_not_awaited()
+    accounts[1].search.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failing_step", ["_save_relink_operation", "_forget_lost_mappings"])
+async def test_a_restore_cut_short_is_finished_with_one_undo_record(
+    mass: MusicAssistant, failing_step: str
+) -> None:
+    """A restore that stops after linking the album is finished, and Undo still works."""
+    saved = await mass.music.albums.add_item_to_library(
+        _make_album("tidal-release", TIDAL_INSTANCE, "tidal", "Little Creatures", "Talking Heads")
+    )
+    album_id = int(saved.item_id)
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    apple = ProviderMapping(
+        item_id="apple-release",
+        provider_domain="apple_music",
+        provider_instance=APPLE_INSTANCE,
+        available=True,
+    )
+    await mass.music.albums.add_provider_mappings(album_id, [apple])
+    release = _make_album(
+        "tidal-release", NEW_TIDAL_INSTANCE, "tidal", "Little Creatures", "Talking Heads"
+    )
+    tidal = _make_fake_streaming_provider(NEW_TIDAL_INSTANCE, "tidal", "Tidal", [release])
+    tidal.initialized = asyncio.Event()
+    tidal.initialized.set()
+    tidal.unloading = False
+
+    with (
+        patch.object(
+            mass.music.albums, failing_step, side_effect=RuntimeError("database write failed")
+        ),
+        pytest.raises(RuntimeError),
+    ):
+        await mass.music.albums.restore_lost_mappings(tidal)
+    # the album is linked, and its stored id is still there for the next load
+    linked = await mass.music.albums.get_library_item(album_id)
+    assert (NEW_TIDAL_INSTANCE, "tidal-release") in {
+        (m.provider_instance, m.item_id) for m in linked.provider_mappings
+    }
+    assert await _lost_links(mass) == {(album_id, "tidal", "tidal-release")}
+
+    await mass.music.albums.restore_lost_mappings(tidal)
+
+    album = await mass.music.albums.get_library_item(album_id)
+    assert {(m.provider_instance, m.item_id) for m in album.provider_mappings} == {
+        (APPLE_INSTANCE, "apple-release"),
+        (NEW_TIDAL_INSTANCE, "tidal-release"),
+    }
+    history = await mass.music.albums.relink_history(album_id)
+    assert [(e["evidence"], e["undone"]) for e in history] == [("source_returned", False)]
+    assert history[0]["added_mappings"] == [
+        {
+            "provider_domain": "tidal",
+            "provider_instance": NEW_TIDAL_INSTANCE,
+            "item_id": "tidal-release",
+        }
+    ]
+    assert await _lost_links(mass) == set()
+
+    await mass.music.albums.undo_match(album_id)
+    album = await mass.music.albums.get_library_item(album_id)
+    assert {(m.provider_instance, m.item_id) for m in album.provider_mappings} == {
+        (APPLE_INSTANCE, "apple-release")
+    }
+    # the release is rejected, so a stored id for it does not link it again
+    await mass.music.database.insert(
+        DB_TABLE_LOST_PROVIDER_MAPPINGS,
+        {
+            "media_type": "album",
+            "item_id": album_id,
+            "provider_domain": "tidal",
+            "provider_item_id": "tidal-release",
+        },
+    )
+    tidal.get_album.reset_mock()
+    await mass.music.albums.restore_lost_mappings(tidal)
+    album = await mass.music.albums.get_library_item(album_id)
+    assert {(m.provider_instance, m.item_id) for m in album.provider_mappings} == {
+        (APPLE_INSTANCE, "apple-release")
+    }
+    tidal.get_album.assert_not_awaited()
+    assert await _lost_links(mass) == set()
 
 
 async def test_any_returning_service_links_its_kept_albums_on_load(mass: MusicAssistant) -> None:
