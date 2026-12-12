@@ -47,6 +47,7 @@ from music_assistant.constants import (
     DB_TABLE_ALBUM_ARTISTS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
+    DB_TABLE_FAVORITES,
     DB_TABLE_LOST_PROVIDER_MAPPINGS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_RELINK_OPERATIONS,
@@ -915,6 +916,9 @@ class AlbumsController(MediaControllerBase[Album]):
             cur_provider_domains |= await self._link_musicbrainz_entity(
                 db_album, lambda: musicbrainz.resolve_release(db_album)
             )
+        # only an album in the library gets a relink record, which also retains it; an album
+        # known only as the album of a track keeps out of the library and is just linked
+        in_library = await self._is_library_album(db_album)
         for provider in self.mass.music.providers:
             if provider.domain in cur_provider_domains:
                 continue
@@ -929,7 +933,7 @@ class AlbumsController(MediaControllerBase[Album]):
                 db_album, provider, True, base_tracks_memo, rejected=rejected
             ):
                 # 100% match, record relink operation and add mappings without overwriting identity
-                if db_album.item_id.isdigit():
+                if in_library:
                     await self._record_relink_mappings(
                         int(db_album.item_id),
                         provider.domain,
@@ -2767,6 +2771,25 @@ class AlbumsController(MediaControllerBase[Album]):
         item.album_type = AlbumType(db_row["album_type"])
         item.artists = self._parse_summary_artist_mappings(db_row)
         return item
+
+    async def _is_library_album(self, db_album: Album) -> bool:
+        """
+        Return whether a database album is in the library, not only the album of a track.
+
+        :param db_album: The album as read from the database.
+        """
+        if not db_album.item_id.isdigit():
+            return False
+        if any(mapping.in_library for mapping in db_album.provider_mappings):
+            return True
+        if await self.is_retained(int(db_album.item_id)):
+            return True
+        liked = await self.mass.music.database.get_count_from_query(
+            f"SELECT 1 FROM {DB_TABLE_FAVORITES} WHERE media_type = :media_type "
+            "AND item_id = :item_id AND favorite = 1",
+            {"media_type": MediaType.ALBUM.value, "item_id": int(db_album.item_id)},
+        )
+        return liked > 0
 
 
 def _canonical_album_barcodes(album: Album) -> set[str]:

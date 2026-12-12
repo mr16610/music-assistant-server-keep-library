@@ -1835,3 +1835,64 @@ async def test_database_cleanup_keeps_stored_ids_of_items_that_still_exist(
         ("track", int(track.item_id), "extra-2"),
         ("playlist", int(playlist.item_id), "list-2"),
     }
+
+
+@pytest.mark.parametrize("case", ["track_album", "saved", "liked"])
+async def test_matching_an_album_keeps_it_out_of_the_library_unless_it_is_there(
+    mass: MusicAssistant, case: str
+) -> None:
+    """A match links the album of a track without adding it; a library album gets a relink record."""
+    for domain, instance in (("tidal", TIDAL_INSTANCE), ("spotify", SPOTIFY_INSTANCE)):
+        mass.config.set(
+            f"{CONF_PROVIDERS}/{instance}",
+            {
+                "domain": domain,
+                "type": ProviderType.MUSIC.value,
+                "access": ProviderAccess(sharing=ProviderSharing.EVERYONE).to_dict(),
+            },
+        )
+    album = await mass.music.albums.add_item_to_library(
+        _make_album(
+            "tidal-toto",
+            TIDAL_INSTANCE,
+            "tidal",
+            "Toto",
+            "TOTO",
+            in_library=case == "saved",
+            year=1978,
+        )
+    )
+    album_id = int(album.item_id)
+    if case == "liked":
+        await mass.music.favorites.set(MediaType.ALBUM, album_id, True, ["user-a"])
+    spotify = _make_fake_streaming_provider(SPOTIFY_INSTANCE, "spotify", "Spotify", [])
+    match = [
+        ProviderMapping(
+            item_id="spotify-toto",
+            provider_domain="spotify",
+            provider_instance=SPOTIFY_INSTANCE,
+            available=True,
+        )
+    ]
+    with (
+        patch.object(
+            type(mass.music), "providers", new_callable=PropertyMock, return_value=[spotify]
+        ),
+        patch.object(mass.music.albums, "_match_provider", AsyncMock(return_value=match)),
+    ):
+        await mass.music.albums.match_providers(await mass.music.albums.get_library_item(album_id))
+
+    after = await mass.music.albums.get_library_item(album_id)
+    assert {m.provider_domain for m in after.provider_mappings} == {"tidal", "spotify"}
+    relinks = await mass.music.database.get_rows_from_query(
+        "SELECT evidence FROM relink_operations WHERE media_type = 'album' AND item_id = :id",
+        {"id": album_id},
+        limit=0,
+    )
+    retained = await mass.music.albums.is_retained(album_id)
+    if case == "track_album":
+        assert relinks == []
+        assert retained is False
+    else:
+        assert [row["evidence"] for row in relinks] == ["match"]
+        assert retained is True
