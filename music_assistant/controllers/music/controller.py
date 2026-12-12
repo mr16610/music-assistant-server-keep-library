@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import aclosing, suppress
 from copy import deepcopy
 from dataclasses import replace
 from itertools import zip_longest
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
 from music_assistant_models.auth import Scope
@@ -173,6 +175,7 @@ from music_assistant.helpers.compare import (
 from music_assistant.helpers.database import UNSET, DatabaseConnection
 from music_assistant.helpers.datetime import (
     local_clock_time_to_utc,
+    now,
     utc_timestamp,
 )
 from music_assistant.helpers.json import json_loads, serialize_to_json
@@ -255,6 +258,13 @@ def _album_title_match(base: str, other: str) -> str:
 PROVIDER_RELOAD_WAIT: Final[float] = 30
 
 # the library folders the default MusicProvider.browse lists, by their path
+# the nightly copy of the library database: where it goes, how many are kept, and when it runs
+# (local time, before the database cleanup at 05:00)
+LIBRARY_BACKUP_TASK_ID: Final[str] = "music_library_backup"
+LIBRARY_BACKUP_FOLDER: Final[str] = "library_backups"
+LIBRARY_BACKUPS_KEPT: Final[int] = 14
+_LIBRARY_BACKUP_TIME: Final[tuple[int, int]] = (4, 30)
+
 _LIBRARY_FOLDERS: Final[dict[str, MediaType]] = {
     "artists": MediaType.ARTIST,
     "albums": MediaType.ALBUM,
@@ -541,6 +551,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         ):
             await self.cleanup_provider(removed_provider)
         self._register_database_cleanup_task()
+        self._register_library_backup_task()
         self._register_provider_mapping_correction_task()
         self._restore_track_reconciliation_state()
         self._register_track_reconciliation_task()
@@ -5022,3 +5033,47 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             "AND b.provider_domain = 'builtin')))",
             {"provider_instance": provider_instance},
         )
+
+    def _register_library_backup_task(self) -> BackgroundTask:
+        """Register the nightly copy of the library database."""
+        utc_hour, utc_minute = local_clock_time_to_utc(*_LIBRARY_BACKUP_TIME)
+        return self.mass.tasks.register_scheduled_task(
+            task_id=LIBRARY_BACKUP_TASK_ID,
+            name="Library backup",
+            handler=self._backup_library_database,
+            schedule=TaskSchedule.daily(hour=utc_hour, minute=utc_minute),
+            metadata={"task_domain": "music_library_backup"},
+            allow_retry=True,
+        )
+
+    async def _backup_library_database(self) -> str:
+        """
+        Write a consistent copy of the library database and keep the newest copies.
+
+        The library is the only record of what a user kept from music sources that are gone,
+        so it is copied every night to `<storage>/library_backups/library-<local time>.db`.
+        The database is opened in exclusive locking mode, so no other process can read it
+        while the server runs: the copy is made on the server's own connection with
+        `VACUUM INTO`, a consistent snapshot that does not stop the server. Only the newest
+        `LIBRARY_BACKUPS_KEPT` copies are kept.
+
+        :return: The path of the new copy.
+        """
+        folder = os.path.join(self.mass.storage_path, LIBRARY_BACKUP_FOLDER)
+        await asyncio.to_thread(os.makedirs, folder, exist_ok=True)
+        target = os.path.join(folder, f"library-{now().strftime('%Y%m%d-%H%M%S')}.db")
+        partial = f"{target}.part"
+        await asyncio.to_thread(Path(partial).unlink, missing_ok=True)
+        # VACUUM can not run inside a transaction; commit what the shared connection holds
+        await self.database.commit()
+        await self.database.execute("VACUUM INTO :target", {"target": partial})
+        await asyncio.to_thread(os.replace, partial, target)
+        copies = sorted(
+            name
+            for name in await asyncio.to_thread(os.listdir, folder)
+            if name.startswith("library-") and name.endswith(".db")
+        )
+        for name in copies[:-LIBRARY_BACKUPS_KEPT]:
+            await asyncio.to_thread(Path(folder, name).unlink)
+        self.logger.info("Library database copied to %s", target)
+        return target
