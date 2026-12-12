@@ -88,3 +88,38 @@ async def test_the_backup_runs_every_night_before_the_cleanup(mass: MusicAssista
     assert task.schedule is not None
     hour, minute = local_clock_time_to_utc(4, 30)
     assert (task.schedule.hour, task.schedule.minute) == (hour, minute)
+
+
+async def test_a_copy_left_unfinished_by_an_earlier_run_is_removed(mass: MusicAssistant) -> None:
+    """A partial copy from a run that died, for instance on a full disk, does not pile up."""
+    folder = Path(mass.storage_path, LIBRARY_BACKUP_FOLDER)
+    folder.mkdir(parents=True, exist_ok=True)
+    leftover = folder / "library-20200101-000000.db.part"
+    leftover.write_bytes(b"partial")
+
+    await mass.music._backup_library_database()
+
+    assert not leftover.exists()
+
+
+async def test_a_write_just_before_the_copy_does_not_fail_it(mass: MusicAssistant) -> None:
+    """Another task writing between the commit and the copy does not cost the night's backup."""
+    database = mass.music.database
+    commit = database.commit
+    writes: list[int] = []
+
+    async def commit_then_another_write() -> None:
+        await commit()
+        if not writes:
+            # another task's write opens a transaction on the shared connection
+            writes.append(1)
+            await database.execute("UPDATE playlists SET name = name WHERE 0")
+
+    database.commit = commit_then_another_write  # type: ignore[method-assign]
+    try:
+        target = Path(await mass.music._backup_library_database())
+    finally:
+        database.commit = commit  # type: ignore[method-assign]
+
+    assert writes
+    assert target.exists()

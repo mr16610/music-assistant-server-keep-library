@@ -574,6 +574,7 @@ class TracksController(MediaControllerBase[Track]):
                 extra_query_params=extra_query_params,
                 extra_join_parts=extra_join_parts,
                 in_library_only=True,
+                include_retained=provider is None,
                 summary=summary,
                 reachable_via=reachable_via,
                 random_seed=random_seed,
@@ -1371,6 +1372,9 @@ class TracksController(MediaControllerBase[Track]):
                     await self._restore_lost_track(
                         row["item_id"], row["provider_item_id"], provider
                     )
+                except MediaNotFoundError, InvalidDataError:
+                    # this track only: its id stays for the next load, the others are restored
+                    continue
                 except PROVIDER_FETCH_ERRORS as err:
                     # A provider failure is not evidence that the track is gone.
                     self.logger.debug("Restoring lost track links paused: %s", type(err).__name__)

@@ -52,7 +52,9 @@ from music_assistant.constants import (
     CONF_ENTRY_LIBRARY_SYNC_ALBUM_TRACKS,
     CONF_ENTRY_LIBRARY_SYNC_DELETIONS,
     CONF_ENTRY_LIBRARY_SYNC_PLAYLIST_TRACKS,
+    DB_TABLE_LOST_PROVIDER_MAPPINGS,
     DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_RELINK_OPERATIONS,
     PlaylistPlayableItem,
 )
 from music_assistant.controllers.cache.helpers import forget_cached
@@ -1715,7 +1717,12 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         update_current_task_progress_text("Finalizing library sync")
 
     async def _remove_library_membership(
-        self, controller: MediaControllerBase[Any], media_type: MediaType, db_id: int
+        self,
+        controller: MediaControllerBase[Any],
+        media_type: MediaType,
+        db_id: int,
+        *,
+        gone_at_source: bool = True,
     ) -> bool:
         """
         Take a library item out of this provider's library, as when it was removed there.
@@ -1723,11 +1730,14 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         Clears this provider's in-library mark on the item. A streaming provider keeps the
         item and its mappings in the database for their metadata, and it leaves the library
         unless another provider still holds it there. A non-streaming provider removes the
-        item entirely when no other provider holds it. Nothing is written back to the provider.
+        item entirely when no other provider holds it and it is gone at the source. Nothing is
+        written back to the provider.
 
         :param controller: The media controller of the media type.
         :param media_type: The media type of the item.
         :param db_id: The library id of the item.
+        :param gone_at_source: The item is no longer at the source. False when only the sync
+            of its media type was turned off: the item, and what it is part of, stays.
         :return: True if the item is no longer in the library, False if another provider
             still holds it there or it was already gone.
         """
@@ -1742,7 +1752,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             for x in library_item.provider_mappings
             if x.provider_instance != self.instance_id and x.in_library
         }
-        if not remaining_providers_in_library and not self.is_streaming_provider:
+        if not remaining_providers_in_library and not self.is_streaming_provider and gone_at_source:
             # for non-streaming providers (local files, library-middlemen
             # like subsonic/jellyfin/plex) an item removed from the provider
             # is actually gone; fully remove it to avoid dangling records
@@ -1755,9 +1765,10 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                 mapping.provider_instance == self.instance_id and mapping.in_library
                 for mapping in library_item.provider_mappings
             ):
-                # A successful sync detected an individual unsave. This is
-                # independent of the retention choice on source removal.
-                await controller.clear_library_retention(db_id)
+                # A successful sync detected an individual unsave, or the album sync was
+                # turned off. An album kept when another service was removed stays kept.
+                if not await self._kept_from_another_service(db_id):
+                    await controller.clear_library_retention(db_id)
             # the likes came from the sources that no longer hold the
             # item; a dislike is the user's own and survives
             await self.mass.music.favorites.clear_likes(media_type, db_id)
@@ -1798,13 +1809,37 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         removed = 0
         kept = 0
         for db_id in sorted(db_ids):
-            if await self._remove_library_membership(controller, media_type, db_id):
+            if await self._remove_library_membership(
+                controller, media_type, db_id, gone_at_source=False
+            ):
                 removed += 1
             else:
                 kept += 1
             await asyncio.sleep(0)  # yield to eventloop
         await self.reset_library_sync_state(media_type)
         return removed, kept
+
+    async def _kept_from_another_service(self, album_id: int) -> bool:
+        """
+        Return whether an album was kept when another music service was removed.
+
+        Such an album remembers its album on that service, or was linked again by a match.
+
+        :param album_id: The library album id.
+        """
+        values = {"item_id": album_id, "domain": self.domain}
+        return bool(
+            await self.mass.music.database.get_count_from_query(
+                f"SELECT 1 FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} WHERE media_type = 'album' "
+                "AND item_id = :item_id AND provider_domain != :domain",
+                values,
+            )
+            or await self.mass.music.database.get_count_from_query(
+                f"SELECT 1 FROM {DB_TABLE_RELINK_OPERATIONS} WHERE media_type = 'album' "
+                "AND item_id = :item_id AND provider_domain != :domain AND undone = 0",
+                values,
+            )
+        )
 
     async def reset_library_sync_state(self, media_type: MediaType) -> None:
         """

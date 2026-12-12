@@ -102,6 +102,8 @@ def _build_mass(prev_library_ids: list[int] | None = None) -> MagicMock:
     mass.music.genres.sync_media_item_genres = AsyncMock()
     mass.music.favorites = AsyncMock()
     mass.music.library_supported = MagicMock(return_value=True)
+    # no album was kept when another service was removed
+    mass.music.database.get_count_from_query = AsyncMock(return_value=0)
 
     # controller used by the deletion pass
     controller = AsyncMock()

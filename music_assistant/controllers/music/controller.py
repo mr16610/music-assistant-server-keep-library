@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import aclosing, suppress
@@ -81,6 +82,7 @@ from music_assistant.constants import (
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_RELINK_OPERATIONS,
     DB_TABLE_TRACK_ARTISTS,
     DB_TABLE_TRACKS,
     PROVIDERS_WITH_SHAREABLE_URLS,
@@ -263,6 +265,8 @@ PROVIDER_RELOAD_WAIT: Final[float] = 30
 LIBRARY_BACKUP_TASK_ID: Final[str] = "music_library_backup"
 LIBRARY_BACKUP_FOLDER: Final[str] = "library_backups"
 LIBRARY_BACKUPS_KEPT: Final[int] = 14
+# tries at copying while other tasks write on the shared database connection
+_BACKUP_ATTEMPTS: Final[int] = 5
 _LIBRARY_BACKUP_TIME: Final[tuple[int, int]] = (4, 30)
 
 _LIBRARY_FOLDERS: Final[dict[str, MediaType]] = {
@@ -577,6 +581,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
 
     async def on_provider_loaded(self, provider: MusicProvider) -> None:
         """Handle logic when a provider is loaded."""
+        # a source added again (a single-account one keeps its id) links its items again
+        self._removed_provider_instances.discard(provider.instance_id)
         await self.schedule_provider_sync(provider.instance_id)
         if provider.is_streaming_provider and MediaType.ALBUM in provider.supported_media_types:
             self.mass.create_task(
@@ -2821,12 +2827,17 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             params,
         )
         if not keep:
+            # only what this source held in its library goes: an item kept from an earlier
+            # source, or matched by the user, that this source only links for playback stays
             await self.database.execute_write(
                 f"DELETE FROM {DB_TABLE_LIBRARY_RETENTION} AS r "
                 f"WHERE EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
-                "WHERE p.media_type = r.media_type AND p.item_id = r.item_id AND p.provider_instance = :provider) "
+                "WHERE p.media_type = r.media_type AND p.item_id = r.item_id AND p.provider_instance = :provider "
+                "AND p.in_library = 1) "
                 f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
-                "WHERE p.media_type = r.media_type AND p.item_id = r.item_id AND p.provider_instance != :provider)",
+                "WHERE p.media_type = r.media_type AND p.item_id = r.item_id AND p.provider_instance != :provider) "
+                f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_RELINK_OPERATIONS} op "
+                "WHERE op.media_type = r.media_type AND op.item_id = r.item_id AND op.undone = 0)",
                 params,
             )
             self.mass.config.set_raw_core_config_value(
@@ -5063,10 +5074,22 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await asyncio.to_thread(os.makedirs, folder, exist_ok=True)
         target = os.path.join(folder, f"library-{now().strftime('%Y%m%d-%H%M%S')}.db")
         partial = f"{target}.part"
-        await asyncio.to_thread(Path(partial).unlink, missing_ok=True)
-        # VACUUM can not run inside a transaction; commit what the shared connection holds
-        await self.database.commit()
-        await self.database.execute("VACUUM INTO :target", {"target": partial})
+        # only one copy is made at a time: a partial one is left over from a run that died
+        for name in await asyncio.to_thread(os.listdir, folder):
+            if name.startswith("library-") and name.endswith(".db.part"):
+                await asyncio.to_thread(Path(folder, name).unlink, missing_ok=True)
+        for attempt in range(1, _BACKUP_ATTEMPTS + 1):
+            # VACUUM can not run inside a transaction; commit what the shared connection holds
+            await self.database.commit()
+            try:
+                await self.database.execute("VACUUM INTO :target", {"target": partial})
+                break
+            except sqlite3.OperationalError as err:
+                # another task wrote on the shared connection between the commit and the copy
+                await asyncio.to_thread(Path(partial).unlink, missing_ok=True)
+                if "transaction" not in str(err) or attempt == _BACKUP_ATTEMPTS:
+                    raise
+                await asyncio.sleep(attempt)
         await asyncio.to_thread(os.replace, partial, target)
         copies = sorted(
             name

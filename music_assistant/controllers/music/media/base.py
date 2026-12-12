@@ -1821,9 +1821,22 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
     @final
     async def remove_provider_mapping(
-        self, item_id: str | int, provider_instance_id: str, provider_item_id: str
+        self,
+        item_id: str | int,
+        provider_instance_id: str,
+        provider_item_id: str,
+        *,
+        rebuild_from_remaining: bool = True,
     ) -> None:
-        """Remove provider mapping(s) from item."""
+        """
+        Remove provider mapping(s) from item.
+
+        :param item_id: The library item ID.
+        :param provider_instance_id: The provider instance of the mapping.
+        :param provider_item_id: The provider item ID of the mapping.
+        :param rebuild_from_remaining: Rebuild the item from its one remaining mapping, if a
+            single one is left. Off when the removed mapping never contributed to the item.
+        """
         db_id = int(item_id)  # ensure integer
         try:
             library_item = await self.get_library_item(db_id)
@@ -1909,8 +1922,10 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         ) and await self._remove_provider_images(db_id, provider_instance_id)
         # data merged in from the removed mapping (e.g. its artists) can only be told apart
         # from the rest when a single source is left, so the item is rebuilt from that one
-        refreshed = len(remaining_mappings) == 1 and await self._refresh_from_provider_mapping(
-            db_id, next(iter(remaining_mappings))
+        refreshed = (
+            rebuild_from_remaining
+            and len(remaining_mappings) == 1
+            and await self._refresh_from_provider_mapping(db_id, next(iter(remaining_mappings)))
         )
         await self._after_provider_mapping_removed(db_id, provider_instance_id)
         self.logger.debug(
@@ -3555,6 +3570,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             provider_filter=self._provider_filter_considering_reachability(provider, reachable_via),
             played_only=played_only,
             in_library_only=True,
+            # the listing shows the kept items too, so their rows count here as well
+            include_retained=provider is None,
             reachable_via=reachable_via,
         )
         query_parts.extend(self.listing_filter(query_params))
@@ -4556,6 +4573,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             await self._merge_library_item_references(target_id, source_id)
             await self._merge_library_playlog(target_id, source_id)
             await self.mass.music.favorites.move_item(self.media_type, source_id, target_id)
+            await self._merge_retention_records(target_id, source_id)
             # the transfer commits in steps (see `deferred_commit`), so it is ordered to
             # leave the source repairable wherever it is cut short: relations are copied
             # rather than moved, and only dropped once the target holds them and the
@@ -4829,6 +4847,40 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 (DB_TABLE_TRACK_ARTISTS, "track_id"),
             )
         return ()
+
+    async def _merge_retention_records(self, target_id: int, source_id: int) -> None:
+        """
+        Pass on to the target that the source is kept, and its relink and stored id records.
+
+        Removing the source afterwards deletes its own records.
+
+        :param target_id: Library ID of the item that remains after the merge.
+        :param source_id: Library ID of the item merged into it.
+        """
+        values = {
+            "target_id": target_id,
+            "source_id": source_id,
+            "media_type": self.media_type.value,
+        }
+        for table, columns in (
+            (DB_TABLE_LIBRARY_RETENTION, "source, timestamp_added"),
+            (DB_TABLE_RELINK_REJECTIONS, "provider_instance, provider_item_id, timestamp_created"),
+            (
+                DB_TABLE_LOST_PROVIDER_MAPPINGS,
+                "provider_domain, provider_item_id, timestamp_created",
+            ),
+        ):
+            await self.mass.music.database.execute_write(
+                f"INSERT OR IGNORE INTO {table} (media_type, item_id, {columns}) "
+                f"SELECT media_type, :target_id, {columns} FROM {table} "
+                "WHERE media_type = :media_type AND item_id = :source_id",
+                values,
+            )
+        await self.mass.music.database.execute_write(
+            f"UPDATE {DB_TABLE_RELINK_OPERATIONS} SET item_id = :target_id "
+            "WHERE media_type = :media_type AND item_id = :source_id",
+            values,
+        )
 
     async def _merge_library_item_references(self, target_id: int, source_id: int) -> None:
         """Transfer references to the source item owned by specialized controllers."""

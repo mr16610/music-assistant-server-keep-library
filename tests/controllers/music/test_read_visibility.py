@@ -202,6 +202,12 @@ async def test_resolve_visible_provider(music: MusicController) -> None:
     with _as_user(MEMBER):
         assert music.resolve_visible_provider(THEIRS).instance_id == MY_SPOTIFY
     music.mass._providers[THEIRS] = their_spotify
+    # a removed account, whose configuration is gone, is replaced by another account of its
+    # service: its instance id still names the service
+    with _as_user(OWNER):
+        assert music.resolve_visible_provider("spotify--Removed1").domain == "spotify"
+    with _as_user(GUEST), pytest.raises(ProviderUnavailableError):
+        music.resolve_visible_provider("deezer--Removed1")
     # a visible source that is not loaded is unavailable, not forbidden
     _mock(music, MINE).available = False
     with _as_user(MEMBER), pytest.raises(ProviderUnavailableError):

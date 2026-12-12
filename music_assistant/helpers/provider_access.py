@@ -224,10 +224,13 @@ def visible_provider(
         provider = mass.get_provider(instance_id_or_domain)
         if provider is None and user is not None:
             # an account that is not loaded at all hands the request to another loaded account
-            # of its streaming service, as an unavailable one does
+            # of its streaming service, as an unavailable one does; the id of a removed account,
+            # whose configuration is gone, still starts with its service (`<domain>--<suffix>`)
             domain = next(
                 (s.domain for s in _music_sources(mass) if s.instance_id == instance_id_or_domain),
                 None,
+            ) or (
+                instance_id_or_domain.split("--", 1)[0] if "--" in instance_id_or_domain else None
             )
             provider = next(
                 (

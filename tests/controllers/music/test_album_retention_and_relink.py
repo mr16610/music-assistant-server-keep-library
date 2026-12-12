@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -11,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.access import ProviderAccess
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import (
     EventType,
     ExternalID,
@@ -20,7 +22,12 @@ from music_assistant_models.enums import (
     ProviderSharing,
     ProviderType,
 )
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import (
+    InvalidDataError,
+    MediaNotFoundError,
+    ProviderUnavailableError,
+    ResourceTemporarilyUnavailable,
+)
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -38,6 +45,10 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.music.constants import CONF_DELETED_PROVIDERS
 from music_assistant.controllers.music.migrations import _migrate_library_retention
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.helpers.playlists import parse_m3u
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
@@ -471,6 +482,78 @@ async def test_keep_source_library_converts_playlist_before_disconnect(
         else:
             m3u = builtin.import_playlist.await_args.args[0]
             assert [item.path for item in parse_m3u(m3u)] == [entry.uri for entry in entries]
+
+
+@pytest.mark.parametrize("mode", ["gone", "as_member"])
+async def test_keep_library_reads_as_the_server_and_skips_deleted_playlists(
+    mass: MusicAssistant, mode: str
+) -> None:
+    """A playlist deleted on the service is skipped; the source is read as the server."""
+    source = TIDAL_INSTANCE
+    config_key = f"{CONF_PROVIDERS}/{source}"
+    mass.config.set(config_key, {"domain": "tidal", "type": ProviderType.MUSIC.value})
+    playlists = mass.music.playlists
+    saved = await playlists.add_item_to_library(
+        Playlist(
+            item_id="saved",
+            provider=source,
+            name="Saved playlist",
+            provider_mappings={
+                ProviderMapping(
+                    item_id="saved",
+                    provider_instance=source,
+                    provider_domain="tidal",
+                    in_library=True,
+                )
+            },
+        )
+    )
+    readers: list[Any] = []
+
+    async def iter_tracks(*_args: Any, **_kwargs: Any) -> Any:
+        readers.append(get_current_user())
+        if mode == "gone":
+            raise MediaNotFoundError("Playlist deleted on the service")
+        yield Track(item_id="first", name="first", provider=source, provider_mappings=set())
+
+    builtin = MagicMock(spec=BuiltinProvider)
+    local = Playlist(
+        item_id="local",
+        provider="builtin",
+        name=saved.name,
+        is_editable=True,
+        provider_mappings={
+            ProviderMapping(item_id="local", provider_instance="builtin", provider_domain="builtin")
+        },
+    )
+    builtin.import_playlist = AsyncMock(return_value=(local, 1))
+    # a user who may remove the source, whatever its sharing hides from them
+    member = User(user_id="member", username="member", role=UserRole.USER)
+    with (
+        patch.object(playlists, "_playlist_provider", return_value=MagicMock()),
+        patch.object(playlists, "iter_tracks", side_effect=iter_tracks),
+        patch.object(
+            mass,
+            "get_provider",
+            side_effect=lambda *args, **_kwargs: builtin if args[0] == "builtin" else None,
+        ),
+        patch.object(mass.webserver.auth, "cleanup_user_shortcuts", new_callable=AsyncMock),
+        patch.object(mass.config, "_check_provider_manage_permission"),
+        user_auth_context(member),
+    ):
+        await mass.config.remove_provider_config(source, keep_library=True)
+
+    assert mass.config.get(config_key) is None
+    # the source's playlists are read as the server, not narrowed to that user
+    assert readers == [None]
+    if mode == "gone":
+        # nothing is left to keep, and the rest of the removal went ahead
+        builtin.import_playlist.assert_not_awaited()
+        with pytest.raises(MediaNotFoundError):
+            await playlists.get_library_item(saved.item_id)
+    else:
+        current = await playlists.get_library_item(saved.item_id)
+        assert {mapping.provider_instance for mapping in current.provider_mappings} == {"builtin"}
 
 
 @pytest.mark.parametrize(
@@ -952,7 +1035,7 @@ async def test_match_candidates_skip_tracklists_without_a_base_tracklist(
 
 
 @pytest.mark.parametrize(
-    "case", ["match", "wrong_artist", "ambiguous", "claimed", "rejected", "private"]
+    "case", ["match", "wrong_artist", "ambiguous", "claimed", "rejected", "private", "waiting"]
 )
 async def test_readded_tidal_safely_links_spotify_relinked_albums(
     mass: MusicAssistant, case: str
@@ -971,7 +1054,8 @@ async def test_readded_tidal_safely_links_spotify_relinked_albums(
     saved = await mass.music.albums.add_item_to_library(
         _make_album("spotify-release", SPOTIFY_INSTANCE, "spotify", "The Wall", "Pink Floyd")
     )
-    await mass.music.albums._record_relink_mappings(
+    # the record of an earlier match to this Spotify release
+    await mass.music.albums._save_relink_operation(
         int(saved.item_id),
         "spotify",
         SPOTIFY_INSTANCE,
@@ -991,6 +1075,17 @@ async def test_readded_tidal_safely_links_spotify_relinked_albums(
     if case == "rejected":
         await mass.music.albums.reject_match_candidate(
             saved.item_id, "tidal--removed", "tidal-release"
+        )
+    if case == "waiting":
+        # its own Tidal album, which this account can not read now, stays its Tidal album
+        await mass.music.database.insert(
+            DB_TABLE_LOST_PROVIDER_MAPPINGS,
+            {
+                "media_type": "album",
+                "item_id": int(saved.item_id),
+                "provider_domain": "tidal",
+                "provider_item_id": "tidal-original",
+            },
         )
     release = _make_album(
         "tidal-release",
@@ -1896,3 +1991,326 @@ async def test_matching_an_album_keeps_it_out_of_the_library_unless_it_is_there(
     else:
         assert [row["evidence"] for row in relinks] == ["match"]
         assert retained is True
+
+
+async def test_undoing_a_match_keeps_the_album_as_it_was(mass: MusicAssistant) -> None:
+    """Undoing one of two matches does not rebuild the kept album from the other edition."""
+    album_id = await _greyed_out_money_for_nothing(mass)
+    remaster = _make_album(
+        "sp-ds-2022",
+        SPOTIFY_INSTANCE,
+        "spotify",
+        "Money For Nothing (2022 Remaster)",
+        "Dire Straits",
+        year=2022,
+    )
+    apple_match = _make_album(
+        "am-ds-1988", APPLE_INSTANCE, "apple_music", "Money For Nothing", "Dire Straits", year=1988
+    )
+    spotify = _make_fake_streaming_provider(SPOTIFY_INSTANCE, "spotify", "Spotify", [remaster])
+    apple = _make_fake_streaming_provider(APPLE_INSTANCE, "apple_music", "Apple", [apple_match])
+    with _patch_providers(mass, [spotify, apple]):
+        await mass.music.albums.confirm_match(album_id, SPOTIFY_INSTANCE, "sp-ds-2022")
+        await mass.music.albums.confirm_match(album_id, APPLE_INSTANCE, "am-ds-1988")
+        undone = await mass.music.albums.undo_match(album_id)
+    assert {(pm.provider_instance, pm.item_id) for pm in undone.provider_mappings} == {
+        (SPOTIFY_INSTANCE, "sp-ds-2022")
+    }
+    assert undone.name == "Money For Nothing"
+    assert undone.year == 1988
+
+
+async def test_a_confirmed_match_is_not_saved_in_that_account(mass: MusicAssistant) -> None:
+    """A confirmed match links the kept album for playback, it is not saved in the account."""
+    album_id = await _greyed_out_money_for_nothing(mass)
+    match = _make_album(
+        "sp-ds-1988", SPOTIFY_INSTANCE, "spotify", "Money For Nothing", "Dire Straits", year=1988
+    )
+    spotify = _make_fake_streaming_provider(SPOTIFY_INSTANCE, "spotify", "Spotify", [match])
+    with _patch_providers(mass, [spotify]):
+        confirmed = await mass.music.albums.confirm_match(album_id, SPOTIFY_INSTANCE, "sp-ds-1988")
+    (mapping,) = confirmed.provider_mappings
+    assert mapping.in_library is False
+    assert await mass.music.albums.is_retained(album_id)
+
+
+async def test_a_failed_undo_leaves_the_album_as_it_was(mass: MusicAssistant) -> None:
+    """Undoing an album without a match raises and does not put the album in the library."""
+    album = await mass.music.albums.add_item_to_library(
+        _make_album("sp-x", SPOTIFY_INSTANCE, "spotify", "Murmur", "R.E.M.", in_library=False)
+    )
+    assert not await mass.music.albums.is_retained(int(album.item_id))
+    with pytest.raises(MediaNotFoundError):
+        await mass.music.albums.undo_match(album.item_id)
+    assert not await mass.music.albums.is_retained(int(album.item_id))
+
+
+async def test_undo_only_removes_what_the_match_added(mass: MusicAssistant) -> None:
+    """A match reviving the user's own unavailable link records nothing to undo."""
+    saved = await mass.music.albums.add_item_to_library(
+        _make_album("sp-ds-1988", SPOTIFY_INSTANCE, "spotify", "Money For Nothing", "Dire Straits")
+    )
+    album_id = int(saved.item_id)
+    await mass.music.albums.set_provider_mappings(
+        album_id, [replace(pm, available=False) for pm in saved.provider_mappings]
+    )
+    match = _make_album(
+        "sp-ds-1988", SPOTIFY_INSTANCE, "spotify", "Money For Nothing", "Dire Straits"
+    )
+    spotify = _make_fake_streaming_provider(SPOTIFY_INSTANCE, "spotify", "Spotify", [match])
+    with _patch_providers(mass, [spotify]):
+        await mass.music.albums.confirm_match(album_id, SPOTIFY_INSTANCE, "sp-ds-1988")
+        assert await mass.music.albums.relink_history(album_id) == []
+        with pytest.raises(MediaNotFoundError):
+            await mass.music.albums.undo_match(album_id)
+    album = await mass.music.albums.get_library_item(album_id)
+    assert {(pm.provider_instance, pm.item_id) for pm in album.provider_mappings} == {
+        (SPOTIFY_INSTANCE, "sp-ds-1988")
+    }
+
+
+async def test_a_rejected_release_stays_rejected_on_another_account(
+    mass: MusicAssistant,
+) -> None:
+    """A release rejected on one account is not proposed again by another account."""
+    album_id = await _greyed_out_money_for_nothing(mass)
+    match = _make_album(
+        "sp-ds-1988", SPOTIFY_INSTANCE, "spotify", "Money For Nothing", "Dire Straits", year=1988
+    )
+    spotify = _make_fake_streaming_provider(SPOTIFY_INSTANCE, "spotify", "Spotify", [match])
+    with _patch_providers(mass, [spotify]):
+        await mass.music.albums.confirm_match(album_id, SPOTIFY_INSTANCE, "sp-ds-1988")
+        await mass.music.albums.undo_match(album_id)
+    other = _make_album(
+        "sp-ds-1988",
+        NEW_SPOTIFY_INSTANCE,
+        "spotify",
+        "Money For Nothing",
+        "Dire Straits",
+        year=1988,
+    )
+    new_spotify = _make_fake_streaming_provider(NEW_SPOTIFY_INSTANCE, "spotify", "Spotify", [other])
+    with _patch_providers(mass, [new_spotify]):
+        assert await mass.music.albums.match_candidates(album_id) == []
+
+
+async def test_one_failing_service_leaves_the_other_candidates(mass: MusicAssistant) -> None:
+    """A service that cannot answer does not throw away the candidates of the others."""
+    album_id = await _greyed_out_money_for_nothing(mass)
+    spotify = _make_fake_streaming_provider(SPOTIFY_INSTANCE, "spotify", "Spotify", [])
+    spotify.search.side_effect = ResourceTemporarilyUnavailable("rate limited")
+    apple = _make_fake_streaming_provider(
+        APPLE_INSTANCE,
+        "apple_music",
+        "Apple",
+        [
+            _make_album(
+                "am-ds",
+                APPLE_INSTANCE,
+                "apple_music",
+                "Money For Nothing",
+                "Dire Straits",
+                year=1988,
+            )
+        ],
+    )
+    with _patch_providers(mass, [spotify, apple]):
+        candidates = await mass.music.albums.match_candidates(album_id)
+        assert [c["item_id"] for c in candidates] == ["am-ds"]
+        with pytest.raises(ResourceTemporarilyUnavailable):
+            await mass.music.albums.match_candidates(album_id, provider_instance=SPOTIFY_INSTANCE)
+
+
+async def test_one_unreadable_album_does_not_stop_the_restore_of_the_others(
+    mass: MusicAssistant,
+) -> None:
+    """An album the returning service can not read is skipped, the next one is restored."""
+    first = await mass.music.albums.add_item_to_library(
+        _make_album("tidal-bad", TIDAL_INSTANCE, "tidal", "Broken Album", "Talking Heads")
+    )
+    second = await mass.music.albums.add_item_to_library(
+        _make_album("tidal-good", TIDAL_INSTANCE, "tidal", "Remain in Light", "Talking Heads")
+    )
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    release = _make_album(
+        "tidal-good", NEW_TIDAL_INSTANCE, "tidal", "Remain in Light", "Talking Heads"
+    )
+    tidal = _make_fake_streaming_provider(NEW_TIDAL_INSTANCE, "tidal", "Tidal", [release])
+    good_lookup: Callable[[str], Awaitable[Album]] = tidal.get_album.side_effect
+
+    async def _get_album(prov_album_id: str) -> Album:
+        if prov_album_id == "tidal-bad":
+            raise InvalidDataError("unparsable album")
+        return await good_lookup(prov_album_id)
+
+    tidal.get_album.side_effect = _get_album
+    tidal.initialized = asyncio.Event()
+    tidal.initialized.set()
+    tidal.unloading = False
+
+    await mass.music.albums.restore_lost_mappings(tidal)
+
+    assert not (await mass.music.albums.get_library_item(first.item_id)).provider_mappings
+    restored = await mass.music.albums.get_library_item(second.item_id)
+    assert {(pm.provider_instance, pm.item_id) for pm in restored.provider_mappings} == {
+        (NEW_TIDAL_INSTANCE, "tidal-good")
+    }
+    assert (int(first.item_id), "tidal", "tidal-bad") in await _lost_links(mass)
+
+
+async def test_discarding_an_account_keeps_albums_kept_from_an_earlier_one(
+    mass: MusicAssistant,
+) -> None:
+    """An album kept from a removed account stays when a later account is discarded."""
+    saved = await mass.music.albums.add_item_to_library(
+        _make_album("tidal-release", TIDAL_INSTANCE, "tidal", "Fear of Music", "Talking Heads")
+    )
+    album_id = int(saved.item_id)
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    release = _make_album(
+        "tidal-release", NEW_TIDAL_INSTANCE, "tidal", "Fear of Music", "Talking Heads"
+    )
+    tidal = _make_fake_streaming_provider(NEW_TIDAL_INSTANCE, "tidal", "Tidal", [release])
+    tidal.initialized = asyncio.Event()
+    tidal.initialized.set()
+    tidal.unloading = False
+    await mass.music.albums.restore_lost_mappings(tidal)
+    (mapping,) = (await mass.music.albums.get_library_item(album_id)).provider_mappings
+    assert (mapping.provider_instance, mapping.in_library) == (NEW_TIDAL_INSTANCE, False)
+
+    await _remove_source(mass, NEW_TIDAL_INSTANCE, "tidal", keep=False)
+
+    album = await mass.music.albums.get_library_item(album_id)
+    assert await mass.music.albums.is_retained(album_id)
+    assert album.name == "Fear of Music"
+
+
+async def test_a_removed_source_added_again_is_no_longer_treated_as_removed(
+    mass: MusicAssistant,
+) -> None:
+    """A single-account source removed and added back links its items again."""
+    await mass.music.cleanup_provider("radiobrowser")
+    assert mass.music.is_removed_provider_instance("radiobrowser")
+    radiobrowser = _make_fake_streaming_provider("radiobrowser", "radiobrowser", "Radio", [])
+    radiobrowser.is_streaming_provider = False
+    with patch.object(mass.music, "schedule_provider_sync", new_callable=AsyncMock):
+        await mass.music.on_provider_loaded(radiobrowser)
+    assert not mass.music.is_removed_provider_instance("radiobrowser")
+
+
+async def test_merging_a_kept_album_keeps_it_in_the_library(mass: MusicAssistant) -> None:
+    """A kept album merged into a duplicate passes on that it is kept, and its stored ids."""
+    kept = await mass.music.albums.add_item_to_library(
+        _make_album("tidal-release", TIDAL_INSTANCE, "tidal", "Little Creatures", "Talking Heads")
+    )
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    duplicate = await mass.music.albums.add_item_to_library(
+        _make_album(
+            "sp-lc",
+            SPOTIFY_INSTANCE,
+            "spotify",
+            "Little Creatures",
+            "Talking Heads",
+            in_library=False,
+            version="Remastered",
+        )
+    )
+    # like the album of a library track: a row, but not in the library
+    await mass.music.albums.clear_library_retention(int(duplicate.item_id))
+    assert not await mass.music.albums.is_retained(int(duplicate.item_id))
+
+    await mass.music.albums.merge_library_items(duplicate.item_id, kept.item_id)
+
+    target_id = int(duplicate.item_id)
+    assert await mass.music.albums.is_retained(target_id)
+    assert (target_id, "tidal", "tidal-release") in await _lost_links(mass)
+    assert [album.item_id for album in await mass.music.albums.library_items()] == [
+        duplicate.item_id
+    ]
+
+
+async def test_kept_albums_count_in_the_letter_index(mass: MusicAssistant) -> None:
+    """The A-Z index counts the kept albums the listing shows, so a letter starts right."""
+    kept = await mass.music.albums.add_item_to_library(
+        _make_album("tidal-abba", TIDAL_INSTANCE, "tidal", "Abba Gold", "ABBA")
+    )
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    assert not (await mass.music.albums.get_library_item(kept.item_id)).provider_mappings
+    await mass.music.albums.add_item_to_library(
+        _make_album("sp-cars", SPOTIFY_INSTANCE, "spotify", "Cars", "The Cars")
+    )
+    listing = [album.name for album in await mass.music.albums.library_items(order_by="name")]
+    assert listing == ["Abba Gold", "Cars"]
+    index = await mass.music.albums.letter_index()
+    assert {entry["letter"]: entry["offset"] for entry in index} == {"A": 0, "C": 1}
+
+
+async def test_kept_tracks_are_found_by_artist_name(mass: MusicAssistant) -> None:
+    """A search by artist name also finds the artist's kept tracks."""
+    track = await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="tidal-psycho",
+            provider=TIDAL_INSTANCE,
+            name="Psycho Killer",
+            duration=260,
+            artists=UniqueList(
+                [
+                    Artist(
+                        item_id="tidal-th",
+                        provider=TIDAL_INSTANCE,
+                        name="Talking Heads",
+                        provider_mappings={
+                            ProviderMapping(
+                                item_id="tidal-th",
+                                provider_domain="tidal",
+                                provider_instance=TIDAL_INSTANCE,
+                            )
+                        },
+                    )
+                ]
+            ),
+            provider_mappings={
+                ProviderMapping(
+                    item_id="tidal-psycho",
+                    provider_domain="tidal",
+                    provider_instance=TIDAL_INSTANCE,
+                    in_library=True,
+                )
+            },
+        )
+    )
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    assert await mass.music.tracks.is_retained(int(track.item_id))
+    found = await mass.music.tracks.library_items(search="talking heads")
+    assert [t.item_id for t in found] == [track.item_id]
+
+
+async def test_one_unreadable_track_does_not_stop_the_restore_of_the_others(
+    mass: MusicAssistant,
+) -> None:
+    """A track the returning service can not read is skipped, the next one is linked again."""
+    broken = _saved_track(TIDAL_INSTANCE, "tidal")
+    broken.item_id = "broken"
+    broken.name = "The Right Down Line"
+    broken.provider_mappings = {replace(m, item_id="broken") for m in broken.provider_mappings}
+    first = await mass.music.tracks.add_item_to_library(broken)
+    second = await mass.music.tracks.add_item_to_library(_saved_track(TIDAL_INSTANCE, "tidal"))
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    found = _saved_track(NEW_TIDAL_INSTANCE, "tidal")
+    found.provider_mappings = {replace(m, in_library=False) for m in found.provider_mappings}
+    tidal = _track_service(NEW_TIDAL_INSTANCE, "tidal", [found])
+    lookup: Callable[[str], Awaitable[Track]] = tidal.get_track.side_effect
+
+    async def get_track(prov_track_id: str) -> Track:
+        if prov_track_id == "broken":
+            raise InvalidDataError("unparsable track")
+        return await lookup(prov_track_id)
+
+    tidal.get_track.side_effect = get_track
+
+    await mass.music.tracks.restore_lost_mappings(tidal)
+
+    assert not (await mass.music.tracks.get_library_item(first.item_id)).provider_mappings
+    (mapping,) = (await mass.music.tracks.get_library_item(second.item_id)).provider_mappings
+    assert (mapping.provider_instance, mapping.item_id) == (NEW_TIDAL_INSTANCE, "baker-street")
+    assert (int(first.item_id), "tidal", "broken") in await _lost_ids(mass, "track")

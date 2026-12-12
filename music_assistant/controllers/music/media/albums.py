@@ -979,11 +979,16 @@ class AlbumsController(MediaControllerBase[Album]):
                 "AND sp.provider_instance IN :compatible_sources AND op.item_id > :last_id "
                 f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} td "
                 "WHERE td.media_type = 'album' AND td.item_id = op.item_id "
-                "AND td.provider_instance = :tidal_instance) ORDER BY op.item_id",
+                "AND td.provider_instance = :tidal_instance) "
+                # an album that still waits for its own Tidal album is left to that restore
+                f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} lost "
+                "WHERE lost.media_type = 'album' AND lost.item_id = op.item_id "
+                "AND lost.provider_domain = :tidal_domain) ORDER BY op.item_id",
                 {
                     "compatible_sources": compatible_sources,
                     "last_id": last_id,
                     "tidal_instance": provider.instance_id,
+                    "tidal_domain": provider.domain,
                 },
                 limit=_RESTORE_MATCH_BATCH_SIZE,
             )
@@ -995,7 +1000,8 @@ class AlbumsController(MediaControllerBase[Album]):
                 last_id = row["item_id"]
                 try:
                     await self._restore_tidal_album(last_id, provider, compatible_sources)
-                except MediaNotFoundError:
+                except MediaNotFoundError, InvalidDataError:
+                    # this album only: the others are still looked up
                     continue
                 except PROVIDER_FETCH_ERRORS as err:
                     # A provider failure is not evidence that these releases are absent.
@@ -1039,6 +1045,9 @@ class AlbumsController(MediaControllerBase[Album]):
                     await self._restore_lost_album(
                         row["item_id"], row["provider_item_id"], provider
                     )
+                except MediaNotFoundError, InvalidDataError:
+                    # this album only: its id stays for the next load, the others are restored
+                    continue
                 except PROVIDER_FETCH_ERRORS as err:
                     # A provider failure is not evidence that the album is gone.
                     self.logger.debug("Restoring lost album links paused: %s", type(err).__name__)
@@ -1094,14 +1103,27 @@ class AlbumsController(MediaControllerBase[Album]):
             (pm.provider_instance, pm.item_id) for pm in db_album.provider_mappings if pm.available
         }
         base_tracks_memo = _BaseTracksMemo()
-        discovered_per_provider = await asyncio.gather(
+        results = await asyncio.gather(
             *(
                 self._discover_provider_candidates(
                     db_album, provider, base_tracks_memo, rejected=rejected
                 )
                 for provider in providers
-            )
+            ),
+            return_exceptions=True,
         )
+        discovered_per_provider: list[list[tuple[Album, AlbumMatchEvidence]]] = []
+        for provider, result in zip(providers, results, strict=True):
+            if isinstance(result, BaseException):
+                if provider_instance is not None or not isinstance(result, PROVIDER_FETCH_ERRORS):
+                    raise result
+                # a service that cannot answer now leaves the others' candidates standing
+                self.logger.debug(
+                    "No match candidates from %s: %s", provider.instance_id, type(result).__name__
+                )
+                discovered_per_provider.append([])
+            else:
+                discovered_per_provider.append(result)
         seen: set[tuple[str, str]] = set()
         candidates: list[dict[str, Any]] = []
         for provider, discovered in zip(providers, discovered_per_provider, strict=True):
@@ -1217,8 +1239,6 @@ class AlbumsController(MediaControllerBase[Album]):
         """
         album_id = int(db_id)
         await self.get_library_item(album_id)
-        # ensure the album stays retained even if undoing removes its last mapping
-        await self.retain_item(album_id, source="undo_match")
         if operation_id is not None:
             op_row = await self.mass.music.database.get_row(
                 DB_TABLE_RELINK_OPERATIONS,
@@ -1236,10 +1256,17 @@ class AlbumsController(MediaControllerBase[Album]):
         if op_row is None or op_row["undone"]:
             raise MediaNotFoundError(f"No active relink operation found for album {album_id}")
 
+        # ensure the album stays retained even if undoing removes its last mapping
+        await self.retain_item(album_id, source="undo_match")
         added_mappings = json_loads(op_row["added_mappings"])
         for mapping in added_mappings:
+            # a match never changed the album itself, so what is left is not rebuilt from the
+            # other mapping, which may be another edition
             await self.remove_provider_mapping(
-                album_id, mapping["provider_instance"], mapping["item_id"]
+                album_id,
+                mapping["provider_instance"],
+                mapping["item_id"],
+                rebuild_from_remaining=False,
             )
         await self.mass.music.database.update(
             DB_TABLE_RELINK_OPERATIONS,
@@ -2152,7 +2179,17 @@ class AlbumsController(MediaControllerBase[Album]):
             {"media_type": MediaType.ALBUM.value, "item_id": album_id},
             limit=1000,
         )
-        return {(row["provider_instance"], row["provider_item_id"]) for row in rows}
+        rejected = {(row["provider_instance"], row["provider_item_id"]) for row in rows}
+        # a streaming service's ids are the same in every account, so a release rejected on one
+        # account is rejected on the others too, including one added again later
+        for instance_id, item_id in list(rejected):
+            domain = instance_id.split("--", 1)[0]
+            rejected.update(
+                (provider.instance_id, item_id)
+                for provider in self.mass.music.providers
+                if provider.domain == domain and provider.is_streaming_provider
+            )
+        return rejected
 
     async def _restore_tidal_album(
         self, db_id: int, provider: MusicProvider, compatible_sources: list[str]
@@ -2341,8 +2378,9 @@ class AlbumsController(MediaControllerBase[Album]):
 
     async def _commit_relink_match(self, db_id: int, prov_album: Album, evidence: str) -> Album:
         """Record a relink operation and attach the provider album's mappings without overwrite."""
+        # a playback link, not an album saved in that account: the relink keeps it in the library
         mappings = [
-            replace(pm, in_library=True) for pm in prov_album.provider_mappings if pm.available
+            replace(pm, in_library=False) for pm in prov_album.provider_mappings if pm.available
         ]
         if not mappings:
             raise MediaNotFoundError(f"Provider album {prov_album.name} has no available mappings")
@@ -2369,12 +2407,21 @@ class AlbumsController(MediaControllerBase[Album]):
         *,
         evidence: str,
     ) -> None:
-        """Persist a relink operation row and add the mappings to the library album."""
+        """Add the mappings to the library album and record the ones added, so they can be undone."""
         await self.retain_item(db_id, source="relinked")
-        await self._save_relink_operation(
-            db_id, provider_domain, provider_instance, provider_item_id, mappings, evidence=evidence
-        )
-        await self.add_provider_mappings(db_id, mappings)
+        # only what this match added is undone: not a mapping that was there already (if
+        # unavailable), nor one a merged library album brought along, but the copies for the
+        # other accounts of the same service are
+        added = await self._add_provider_mappings(db_id, mappings, merge_conflicts=True)
+        if added:
+            await self._save_relink_operation(
+                db_id,
+                provider_domain,
+                provider_instance,
+                provider_item_id,
+                added,
+                evidence=evidence,
+            )
 
     async def _save_relink_operation(
         self,

@@ -10,17 +10,17 @@ from music_assistant_models.enums import MediaType, ProviderFeature, ProviderTyp
 from music_assistant_models.errors import (
     InsufficientPermissions,
     InvalidDataError,
-    MediaNotFoundError,
 )
-from music_assistant_models.media_items import Artist, ProviderMapping
+from music_assistant_models.media_items import Album, Artist, ProviderMapping, Track, UniqueList
 
-from music_assistant.constants import CONF_LOG_LEVEL
+from music_assistant.constants import CONF_LOG_LEVEL, DB_TABLE_LOST_PROVIDER_MAPPINGS
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import CACHE_CATEGORY_PREV_LIBRARY_IDS, MusicProvider
 
 APPLE_INSTANCE = "apple_music--IjKl9012"
 SPOTIFY_INSTANCE = "spotify--EfGh5678"
 FS_INSTANCE = "filesystem_local--MnOp3456"
+TIDAL_INSTANCE = "tidal--AbCd1234"
 
 
 @pytest.fixture(name="music_mass")
@@ -137,22 +137,69 @@ async def test_running_again_finds_nothing_left_to_remove(music_mass: MusicAssis
     assert await apple.remove_library_items(MediaType.ARTIST) == (0, 0)
 
 
-async def test_local_source_deletes_items_no_other_source_holds(
+async def test_local_source_keeps_the_items_it_still_has(
     music_mass: MusicAssistant,
 ) -> None:
-    """For a non-streaming source the item is gone entirely, as after a sync deletion."""
+    """For a non-streaming source the items leave the library, but nothing is deleted."""
     mass = music_mass
     files = _source(mass, FS_INSTANCE, streaming=False)
     only_files = await _add_artist(mass, "Only files", _mapping(FS_INSTANCE, "f1"))
     shared = await _add_artist(
         mass, "Shared", _mapping(FS_INSTANCE, "f2"), _mapping(SPOTIFY_INSTANCE, "s2")
     )
+    # a track by that artist, saved on Spotify: removing the artist must not take it along
+    artist = await mass.music.artists.get_library_item(only_files)
+    track = await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="s-track",
+            provider=SPOTIFY_INSTANCE,
+            name="Saved on Spotify",
+            duration=200,
+            artists=UniqueList([artist]),
+            provider_mappings={_mapping(SPOTIFY_INSTANCE, "s-track")},
+        )
+    )
 
     assert await files.remove_library_items(MediaType.ARTIST) == (1, 1)
 
-    with pytest.raises(MediaNotFoundError):
-        await mass.music.artists.get_library_item(only_files)
     assert await _listed_artist_ids(mass) == {shared}
+    gone = await mass.music.artists.get_library_item(only_files)
+    assert {(m.provider_instance, m.in_library) for m in gone.provider_mappings} == {
+        (FS_INSTANCE, False)
+    }
+    assert [t.item_id for t in await mass.music.tracks.library_items()] == [track.item_id]
+
+
+async def test_turning_off_a_sync_leaves_an_album_kept_from_a_removed_source(
+    music_mass: MusicAssistant,
+) -> None:
+    """An album kept when another service was removed stays when this sync is turned off."""
+    mass = music_mass
+    tidal = _source(mass, TIDAL_INSTANCE)
+    album = await mass.music.albums.add_item_to_library(
+        Album(
+            item_id="t-album",
+            provider=TIDAL_INSTANCE,
+            name="Kept Album",
+            provider_mappings={_mapping(TIDAL_INSTANCE, "t-album")},
+        )
+    )
+    album_id = int(album.item_id)
+    # it was saved on Spotify too, which was removed with its library kept
+    await mass.music.albums.retain_item(album_id, source="provider_removed")
+    await mass.music.database.insert(
+        DB_TABLE_LOST_PROVIDER_MAPPINGS,
+        {
+            "media_type": "album",
+            "item_id": album_id,
+            "provider_domain": "spotify",
+            "provider_item_id": "s-album",
+        },
+    )
+
+    assert await tidal.remove_library_items(MediaType.ALBUM) == (1, 0)
+
+    assert [a.item_id for a in await mass.music.albums.library_items()] == [album.item_id]
 
 
 async def test_nothing_is_written_back_to_the_source(music_mass: MusicAssistant) -> None:

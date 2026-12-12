@@ -78,6 +78,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_scope,
     set_current_user,
+    system_auth_context,
 )
 from music_assistant.helpers.compare import TrackMatchConfidence, match_policy_minimum_confidence
 from music_assistant.helpers.database import UNSET
@@ -685,17 +686,34 @@ class PlaylistController(MediaControllerBase[Playlist]):
         snapshots: list[tuple[Playlist, list[PlaylistItem]]] = []
         for copied, (playlist, provider_item_id) in enumerate(to_copy):
             self._signal_keep_library_progress(provider_instance, copied, len(to_copy))
-            if self._playlist_provider(provider_instance, strict_provider_instance=True) is None:
-                raise ProviderUnavailableError(f"Cannot read playlists from {provider_instance}")
-            items = [
-                media_item_to_playlist_item(track)
-                async for track in self.iter_tracks(
-                    provider_item_id,
-                    provider_instance,
-                    force_refresh=True,
-                    strict_provider_instance=True,
-                )
-            ]
+            # the caller may remove this source, so its playlists are read as the server: a
+            # source shared with no one is hidden from a user who manages all sources
+            with system_auth_context():
+                if (
+                    self._playlist_provider(provider_instance, strict_provider_instance=True)
+                    is None
+                ):
+                    raise ProviderUnavailableError(
+                        f"Cannot read playlists from {provider_instance}"
+                    )
+                try:
+                    items = [
+                        media_item_to_playlist_item(track)
+                        async for track in self.iter_tracks(
+                            provider_item_id,
+                            provider_instance,
+                            force_refresh=True,
+                            strict_provider_instance=True,
+                        )
+                    ]
+                except MediaNotFoundError:
+                    # deleted on the service since the last sync: nothing left to keep
+                    self.logger.warning(
+                        "Not keeping playlist %s: it no longer exists on %s",
+                        playlist.name,
+                        provider_instance,
+                    )
+                    continue
             snapshots.append((playlist, items))
         self._signal_keep_library_progress(provider_instance, len(to_copy), len(to_copy))
         if not snapshots:
