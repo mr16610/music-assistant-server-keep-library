@@ -164,6 +164,131 @@ async def test_an_album_emptied_by_a_deletion_is_removed(mass: MusicAssistant) -
         await mass.music.albums.get_library_item(db_album.item_id)
 
 
+async def _add_saved_local_album(
+    mass: MusicAssistant, file_paths: list[str], extra_album_mapping: ProviderMapping | None = None
+) -> tuple[Album, list[Track]]:
+    """
+    Add a saved local album with one library track per file.
+
+    :param mass: The MusicAssistant instance.
+    :param file_paths: The files of the album's tracks.
+    :param extra_album_mapping: A mapping of the album on another source.
+    """
+    album_mappings = {
+        ProviderMapping(
+            item_id="Artist/Album",
+            provider_domain="filesystem_local",
+            provider_instance="filesystem_local--test",
+            in_library=True,
+        )
+    }
+    if extra_album_mapping:
+        album_mappings.add(extra_album_mapping)
+    db_album = await mass.music.albums.add_item_to_library(
+        Album(
+            item_id="Artist/Album",
+            provider="filesystem_local--test",
+            name="Album",
+            provider_mappings=album_mappings,
+        )
+    )
+    tracks = []
+    for file_path in file_paths:
+        tracks.append(
+            await mass.music.tracks.add_item_to_library(
+                Track(
+                    item_id=file_path,
+                    provider="filesystem_local--test",
+                    name=file_path.rsplit("/", 1)[1],
+                    album=db_album,
+                    artists=UniqueList(
+                        [
+                            Artist(
+                                item_id="Artist",
+                                provider="filesystem_local--test",
+                                name="Artist",
+                                provider_mappings={
+                                    ProviderMapping(
+                                        item_id="Artist",
+                                        provider_domain="filesystem_local",
+                                        provider_instance="filesystem_local--test",
+                                    )
+                                },
+                            )
+                        ]
+                    ),
+                    provider_mappings={
+                        ProviderMapping(
+                            item_id=file_path,
+                            provider_domain="filesystem_local",
+                            provider_instance="filesystem_local--test",
+                            in_library=True,
+                        )
+                    },
+                )
+            )
+        )
+    return db_album, tracks
+
+
+async def test_a_deleted_file_of_a_saved_album_removes_only_its_track(
+    mass: MusicAssistant,
+) -> None:
+    """Deleting one file of a saved local album removes its track and keeps the rest."""
+    provider, _ = _create_provider()
+    provider.mass = mass
+    files = ["Artist/Album/01 - One.flac", "Artist/Album/02 - Two.flac"]
+    db_album, (deleted, remaining) = await _add_saved_local_album(mass, files)
+
+    await provider._process_deletions({files[0]})
+
+    with pytest.raises(MediaNotFoundError):
+        await mass.music.tracks.get_library_item(deleted.item_id)
+    assert await mass.music.tracks.get_library_item(remaining.item_id)
+    assert [t.item_id for t in await mass.music.albums.tracks(db_album.item_id, "library")] == [
+        remaining.item_id
+    ]
+
+
+@pytest.mark.parametrize("kept_by", ["other_source", "removed_service", "saved_track"])
+async def test_an_emptied_album_kept_for_another_reason_stays(
+    mass: MusicAssistant, kept_by: str
+) -> None:
+    """A deletion leaves the album and track kept by another source or a removed service."""
+    provider, _ = _create_provider()
+    provider.mass = mass
+    file_path = "Artist/Album/01 - Track.flac"
+    extra = (
+        ProviderMapping(
+            item_id="tidal-album",
+            provider_domain="tidal",
+            provider_instance="tidal--test",
+            in_library=True,
+        )
+        if kept_by == "other_source"
+        else None
+    )
+    db_album, (track,) = await _add_saved_local_album(mass, [file_path], extra)
+    if kept_by == "removed_service":
+        await mass.music.database.insert(
+            "lost_provider_mappings",
+            {
+                "media_type": "album",
+                "item_id": int(db_album.item_id),
+                "provider_domain": "spotify",
+                "provider_item_id": "spotify-album",
+            },
+        )
+    elif kept_by == "saved_track":
+        await mass.music.tracks.retain_item(int(track.item_id), source="provider_removed")
+
+    await provider._process_deletions({file_path})
+
+    kept_track = await mass.music.tracks.get_library_item(track.item_id)
+    assert not kept_track.provider_mappings
+    assert await mass.music.albums.get_library_item(db_album.item_id)
+
+
 @pytest.mark.parametrize("other_in_library", [True, False])
 async def test_deleted_file_keeps_other_provider_mappings(
     mass: MusicAssistant, other_in_library: bool

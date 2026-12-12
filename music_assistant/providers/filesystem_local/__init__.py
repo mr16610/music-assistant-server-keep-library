@@ -74,8 +74,11 @@ from music_assistant.constants import (
     DB_TABLE_ALBUMS,
     DB_TABLE_ARTISTS,
     DB_TABLE_AUDIOBOOK_ARTISTS,
+    DB_TABLE_LIBRARY_RETENTION,
+    DB_TABLE_LOST_PROVIDER_MAPPINGS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_TRACK_ARTISTS,
+    DB_TABLE_TRACKS,
     DEFAULT_AUDIOBOOK_PODCAST_GENRE,
     VARIOUS_ARTISTS_MBID,
     VARIOUS_ARTISTS_NAME,
@@ -3051,6 +3054,16 @@ class LocalFileSystemProvider(MusicProvider):
                             artist_ids.add(artist.item_id)
                     for artist in library_item.artists:
                         artist_ids.add(artist.item_id)
+                if (
+                    is_track(library_item)
+                    and is_last_mapping
+                    and not await self._kept_beyond_this_source(library_item.item_id)
+                ):
+                    # a saved album keeps its tracks when its source goes away, but a deleted
+                    # file is gone for good: its track goes, and its album when it is empty
+                    with contextlib.suppress(MediaNotFoundError):
+                        await controller.remove_item_from_library(library_item.item_id)
+                    continue
                 # the library item may also be mapped to other providers,
                 # so only drop this file's mapping
                 await controller.remove_provider_mapping(
@@ -3067,7 +3080,10 @@ class LocalFileSystemProvider(MusicProvider):
         for artist_id in artist_ids:
             artist_albums = await self.mass.music.artists.albums(artist_id, "library", limit=1)
             artist_tracks = await self.mass.music.artists.tracks(artist_id, "library", limit=1)
-            if not (artist_albums or artist_tracks):
+            # the listings leave out kept tracks and albums that no source links any more
+            if not (artist_albums or artist_tracks) and not await self._credits_kept_items(
+                artist_id
+            ):
                 await self.mass.music.artists.remove_item_from_library(artist_id)
 
     async def _prune_missing_local_refs(
@@ -4679,6 +4695,48 @@ class LocalFileSystemProvider(MusicProvider):
         with contextlib.suppress(MediaNotFoundError):
             return await self.exists(file_path)
         return False
+
+    async def _kept_beyond_this_source(self, track_id: str | int) -> bool:
+        """
+        Return whether a library track stays when its last file on this source is deleted.
+
+        It stays when it is kept itself, or when its album is linked by another source or was
+        kept from a removed music service.
+
+        :param track_id: The library id of the track.
+        """
+        query = (
+            f"SELECT 1 FROM {DB_TABLE_LIBRARY_RETENTION} "
+            "WHERE media_type = 'track' AND item_id = :track_id "
+            f"UNION ALL SELECT 1 FROM {DB_TABLE_ALBUM_TRACKS} at "
+            f"JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm "
+            "ON pm.media_type = 'album' AND pm.item_id = at.album_id "
+            "AND pm.provider_instance != :provider_instance "
+            "WHERE at.track_id = :track_id "
+            f"UNION ALL SELECT 1 FROM {DB_TABLE_ALBUM_TRACKS} at "
+            f"JOIN {DB_TABLE_LOST_PROVIDER_MAPPINGS} lost "
+            "ON lost.media_type = 'album' AND lost.item_id = at.album_id "
+            "WHERE at.track_id = :track_id"
+        )
+        params = {"track_id": int(track_id), "provider_instance": self.instance_id}
+        return await self.mass.music.database.get_count_from_query(query, params) > 0
+
+    async def _credits_kept_items(self, artist_id: str | int) -> bool:
+        """
+        Return whether a library artist is still credited on a track or album in the database.
+
+        :param artist_id: The library id of the artist.
+        """
+        query = (
+            f"SELECT 1 FROM {DB_TABLE_TRACK_ARTISTS} ta "
+            f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = ta.track_id "
+            "WHERE ta.artist_id = :artist_id "
+            f"UNION ALL SELECT 1 FROM {DB_TABLE_ALBUM_ARTISTS} aa "
+            f"JOIN {DB_TABLE_ALBUMS} a ON a.item_id = aa.album_id "
+            "WHERE aa.artist_id = :artist_id"
+        )
+        params = {"artist_id": int(artist_id)}
+        return await self.mass.music.database.get_count_from_query(query, params) > 0
 
     def _get_sibling_paths(self) -> list[str]:
         """Return the folders of the other configured sources of this provider domain."""
