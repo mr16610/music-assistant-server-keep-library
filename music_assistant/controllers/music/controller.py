@@ -2811,38 +2811,22 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         return [provider.instance_id for provider in self.providers if provider.available]
 
     async def prepare_provider_library_removal(self, provider_instance: str, keep: bool) -> None:
-        """Prepare local library state before disconnecting a music source."""
-        params = {"provider": provider_instance, "keep": keep}
-        if keep:
-            await self.playlists.preserve_provider_playlists(provider_instance)
-        await self.database.execute_write(
-            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
-            f"SELECT p.media_type, p.item_id, 'provider_removed' FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
-            "WHERE p.provider_instance = :provider AND p.media_type IN ('artist','track','album') "
-            f"AND (p.in_library = 1 OR EXISTS (SELECT 1 FROM {DB_TABLE_FAVORITES} f "
-            "WHERE f.media_type = p.media_type AND f.item_id = p.item_id AND f.favorite = 1)) "
-            f"AND (:keep OR EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} alt "
-            "WHERE alt.media_type = p.media_type AND alt.item_id = p.item_id "
-            "AND alt.provider_instance != :provider))",
-            params,
-        )
-        if not keep:
-            # only what this source held in its library goes: an item kept from an earlier
-            # source, or matched by the user, that this source only links for playback stays
-            await self.database.execute_write(
-                f"DELETE FROM {DB_TABLE_LIBRARY_RETENTION} AS r "
-                f"WHERE EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
-                "WHERE p.media_type = r.media_type AND p.item_id = r.item_id AND p.provider_instance = :provider "
-                "AND p.in_library = 1) "
-                f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
-                "WHERE p.media_type = r.media_type AND p.item_id = r.item_id AND p.provider_instance != :provider) "
-                f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_RELINK_OPERATIONS} op "
-                "WHERE op.media_type = r.media_type AND op.item_id = r.item_id AND op.undone = 0)",
-                params,
-            )
-            self.mass.config.set_raw_core_config_value(
-                self.domain, f"discard_library_{provider_instance}", True
-            )
+        """
+        Prepare local library state before disconnecting a music source.
+
+        A library sync of the source that is still running could add back what the removal
+        deletes, or store links the removal drops, so its syncs are stopped first. If the
+        preparation fails, the source stays and its syncs are scheduled again.
+
+        :param provider_instance: The music source that is removed.
+        :param keep: Keep the source's saved music and playlists in the library.
+        """
+        await self.unschedule_provider_sync(provider_instance, clear_persisted_state=False)
+        try:
+            await self._prepare_provider_library_removal(provider_instance, keep)
+        except Exception:
+            await self.schedule_provider_sync(provider_instance)
+            raise
 
     async def cleanup_provider(self, provider_instance: str) -> None:
         """Cleanup provider records from the database."""
@@ -5100,3 +5084,42 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             await asyncio.to_thread(Path(folder, name).unlink)
         self.logger.info("Library database copied to %s", target)
         return target
+
+    async def _prepare_provider_library_removal(self, provider_instance: str, keep: bool) -> None:
+        """
+        Keep or drop a music source's library entries before the source disconnects.
+
+        :param provider_instance: The music source that is removed.
+        :param keep: Keep the source's saved music and playlists in the library.
+        """
+        params = {"provider": provider_instance, "keep": keep}
+        if keep:
+            await self.playlists.preserve_provider_playlists(provider_instance)
+        await self.database.execute_write(
+            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
+            f"SELECT p.media_type, p.item_id, 'provider_removed' FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
+            "WHERE p.provider_instance = :provider AND p.media_type IN ('artist','track','album') "
+            f"AND (p.in_library = 1 OR EXISTS (SELECT 1 FROM {DB_TABLE_FAVORITES} f "
+            "WHERE f.media_type = p.media_type AND f.item_id = p.item_id AND f.favorite = 1)) "
+            f"AND (:keep OR EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} alt "
+            "WHERE alt.media_type = p.media_type AND alt.item_id = p.item_id "
+            "AND alt.provider_instance != :provider))",
+            params,
+        )
+        if not keep:
+            # only what this source held in its library goes: an item kept from an earlier
+            # source, or matched by the user, that this source only links for playback stays
+            await self.database.execute_write(
+                f"DELETE FROM {DB_TABLE_LIBRARY_RETENTION} AS r "
+                f"WHERE EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
+                "WHERE p.media_type = r.media_type AND p.item_id = r.item_id AND p.provider_instance = :provider "
+                "AND p.in_library = 1) "
+                f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
+                "WHERE p.media_type = r.media_type AND p.item_id = r.item_id AND p.provider_instance != :provider) "
+                f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_RELINK_OPERATIONS} op "
+                "WHERE op.media_type = r.media_type AND op.item_id = r.item_id AND op.undone = 0)",
+                params,
+            )
+            self.mass.config.set_raw_core_config_value(
+                self.domain, f"discard_library_{provider_instance}", True
+            )

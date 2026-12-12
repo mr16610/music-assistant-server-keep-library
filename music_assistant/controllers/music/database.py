@@ -670,9 +670,23 @@ class MusicDatabaseSetupMixin:
             [provider_domain] TEXT NOT NULL,
             [provider_item_id] TEXT NOT NULL,
             [timestamp_created] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+            [lookups_not_found] INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(media_type, item_id, provider_domain, provider_item_id)
             );"""
         )
+        # a table made before the count existed gets it here; every write names its columns,
+        # so earlier versions of the server still work with it
+        lost_columns = {
+            row["name"]
+            for row in await self.database.get_rows_from_query(
+                f"PRAGMA table_info({DB_TABLE_LOST_PROVIDER_MAPPINGS})", limit=0
+            )
+        }
+        if "lookups_not_found" not in lost_columns:
+            await self.database.execute(
+                f"ALTER TABLE {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+                "ADD COLUMN [lookups_not_found] INTEGER NOT NULL DEFAULT 0"
+            )
         await self.database.execute(
             f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_RELINK_OPERATIONS}(
             [id] INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -87,6 +87,7 @@ from music_assistant.controllers.music.constants import (
     COLLECTION_COVER_COUNT,
     EXTERNAL_ID_CACHE_EXPIRATION,
     LISTED_EXTERNAL_ITEM_CACHE_EXPIRATION,
+    LOST_LOOKUP_ATTEMPTS,
     RANDOM_SORT_FIELDS,
     RESUME_POSITION_TOLERANCE_SECONDS,
 )
@@ -4867,7 +4868,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             (DB_TABLE_RELINK_REJECTIONS, "provider_instance, provider_item_id, timestamp_created"),
             (
                 DB_TABLE_LOST_PROVIDER_MAPPINGS,
-                "provider_domain, provider_item_id, timestamp_created",
+                "provider_domain, provider_item_id, timestamp_created, lookups_not_found",
             ),
         ):
             await self.mass.music.database.execute_write(
@@ -5069,3 +5070,42 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                     "target_uri": create_uri(MediaType.ARTIST, "library", str(target_id)),
                 },
             )
+
+    async def _count_lost_lookup_miss(
+        self, db_id: int, provider_domain: str, provider_item_id: str
+    ) -> bool:
+        """
+        Count a load of a music service that found no playable copy of a kept item's stored id.
+
+        After `LOST_LOOKUP_ATTEMPTS` such loads the id is no longer looked up. The item stays
+        kept, and can still be matched by hand.
+
+        :param db_id: The library id of the kept item.
+        :param provider_domain: The domain of the music service.
+        :param provider_item_id: The item's stored id on that service.
+        :return: True if this was the last lookup.
+        """
+        values = {
+            "media_type": self.media_type.value,
+            "item_id": db_id,
+            "provider_domain": provider_domain,
+            "provider_item_id": provider_item_id,
+        }
+        await self.mass.music.database.execute_write(
+            f"UPDATE {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+            "SET lookups_not_found = lookups_not_found + 1 "
+            "WHERE media_type = :media_type AND item_id = :item_id "
+            "AND provider_domain = :provider_domain AND provider_item_id = :provider_item_id",
+            values,
+        )
+        row = await self.mass.music.database.get_row(DB_TABLE_LOST_PROVIDER_MAPPINGS, values)
+        last = row is not None and row["lookups_not_found"] >= LOST_LOOKUP_ATTEMPTS
+        if last:
+            self.logger.info(
+                "No longer looking up %s %s on %s: not found or not playable in %s loads",
+                self.media_type.value,
+                provider_item_id,
+                provider_domain,
+                LOST_LOOKUP_ATTEMPTS,
+            )
+        return last

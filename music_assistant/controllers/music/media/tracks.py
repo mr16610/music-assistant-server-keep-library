@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from collections import Counter
 from collections.abc import Iterable
@@ -57,7 +56,11 @@ from music_assistant.constants import (
     DB_TABLE_TRACKS,
 )
 from music_assistant.controllers.metadata.constants import MUSICBRAINZ_LINK_DOMAINS
-from music_assistant.controllers.music.constants import MATCH_SEARCH_LIMIT, SIMILAR_ITEMS_LIMIT
+from music_assistant.controllers.music.constants import (
+    LOST_LOOKUP_ATTEMPTS,
+    MATCH_SEARCH_LIMIT,
+    SIMILAR_ITEMS_LIMIT,
+)
 from music_assistant.controllers.music.helpers import (
     provider_mappings_for_update,
     search_name_match_clause,
@@ -77,7 +80,6 @@ from music_assistant.helpers.compare import (
     track_durations_agree,
 )
 from music_assistant.helpers.database import UNSET
-from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.external_ids import is_valid_isrc, normalize_external_id
 from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.lyrics import extract_lrc_lyrics, normalize_lrc_lyrics
@@ -107,10 +109,6 @@ if TYPE_CHECKING:
 MAX_CONSECUTIVE_PROVIDER_FAILURES: Final[int] = 3
 # kept tracks looked up per database read when their music service returns
 _RESTORE_TRACK_BATCH_SIZE: Final[int] = 25
-# how long the restore of kept tracks waits for the returning account's first track sync,
-# and how often it checks whether that sync has finished
-_TRACK_SYNC_WAIT_LIMIT: Final[int] = 3600
-_TRACK_SYNC_POLL_INTERVAL: Final[int] = 10
 # how long a rate limited provider is left alone when it named no Retry-After
 DEFAULT_RATE_LIMIT_PAUSE: Final[int] = 60
 # the failures that say the provider itself can serve no item at all: it is unreachable
@@ -1338,10 +1336,10 @@ class TracksController(MediaControllerBase[Track]):
         Link kept tracks again to the track they had on this provider's music service.
 
         A track kept when its music source was removed remembers its id on that service.
-        When an account of the same service loads, the restore first waits for that account's
-        own track sync, which links the kept tracks the account still saves. Each remaining
-        track is then looked up by its id and, while the service can play it, linked again as
-        a playback source outside the account's library.
+        When an account of the same service loads, each kept track without a link on that
+        service is looked up by its id and, while the service can play it, linked again as a
+        playback source outside the account's library. The account's own track sync, which
+        runs at the same time, links the tracks the account still saves.
 
         :param provider: The music provider that has just loaded.
         """
@@ -1351,15 +1349,20 @@ class TracksController(MediaControllerBase[Track]):
         ):
             return
         await provider.initialized.wait()
-        await self._wait_for_first_track_sync(provider)
+        # no wait for the account's own track sync: it links a track the account saves on top
+        # of a link made here, and a track it links first is skipped as already linked
         last_row_id = 0
         while True:
             rows = await self.mass.music.database.get_rows_from_query(
                 "SELECT rowid AS row_id, item_id, provider_item_id "
                 f"FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
                 "WHERE media_type = 'track' AND provider_domain = :provider_domain "
-                "AND rowid > :last_row_id ORDER BY rowid",
-                {"provider_domain": provider.domain, "last_row_id": last_row_id},
+                "AND lookups_not_found < :attempts AND rowid > :last_row_id ORDER BY rowid",
+                {
+                    "provider_domain": provider.domain,
+                    "last_row_id": last_row_id,
+                    "attempts": LOST_LOOKUP_ATTEMPTS,
+                },
                 limit=_RESTORE_TRACK_BATCH_SIZE,
             )
             if not rows:
@@ -2582,26 +2585,6 @@ class TracksController(MediaControllerBase[Track]):
             f"Failed to fetch similar tracks for {ref_item.name}"
         ) from err
 
-    async def _wait_for_first_track_sync(self, provider: MusicProvider) -> None:
-        """
-        Wait, up to a limit, until the track sync of a provider that has just loaded has run.
-
-        Returns at once when the provider has no track sync.
-
-        :param provider: The music provider that has just loaded.
-        """
-        started = utc()
-        deadline = time.monotonic() + _TRACK_SYNC_WAIT_LIMIT
-        while time.monotonic() < deadline and provider.available and not provider.unloading:
-            syncs = self.mass.tasks.get_tasks_by_metadata(
-                task_domain="music_sync",
-                provider_instance=provider.instance_id,
-                media_type=MediaType.TRACK.value,
-            )
-            if all(sync.finished_at is not None and sync.finished_at >= started for sync in syncs):
-                return
-            await asyncio.sleep(_TRACK_SYNC_POLL_INTERVAL)
-
     async def _restore_lost_track(
         self, db_id: int, provider_item_id: str, provider: MusicProvider
     ) -> None:
@@ -2625,14 +2608,18 @@ class TracksController(MediaControllerBase[Track]):
                 provider_item_id,
                 provider.instance_id,
             )
+            await self._count_lost_lookup_miss(db_id, provider.domain, provider_item_id)
             return
         copies = [
             replace(mapping, in_library=False)
             for mapping in prov_track.provider_mappings
             if mapping.available and mapping.provider_instance == provider.instance_id
         ]
-        # a track the service can not play now is looked up again when it next loads
-        if not copies or provider.unloading or not provider.available:
+        if provider.unloading or not provider.available:
+            return
+        if not copies:
+            # a track the service can not play now is looked up again when it next loads
+            await self._count_lost_lookup_miss(db_id, provider.domain, provider_item_id)
             return
         track = await self.get_library_item(db_id)
         if any(mapping.provider_domain == provider.domain for mapping in track.provider_mappings):

@@ -55,6 +55,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.music.constants import (
     CACHE_CATEGORY_MISSING_ALBUM_COPIES,
+    LOST_LOOKUP_ATTEMPTS,
     MATCH_SEARCH_LIMIT,
     MISSING_ALBUM_COPY_CACHE_EXPIRATION,
 )
@@ -983,8 +984,10 @@ class AlbumsController(MediaControllerBase[Album]):
                 # an album that still waits for its own Tidal album is left to that restore
                 f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} lost "
                 "WHERE lost.media_type = 'album' AND lost.item_id = op.item_id "
-                "AND lost.provider_domain = :tidal_domain) ORDER BY op.item_id",
+                "AND lost.provider_domain = :tidal_domain "
+                "AND lost.lookups_not_found < :attempts) ORDER BY op.item_id",
                 {
+                    "attempts": LOST_LOOKUP_ATTEMPTS,
                     "compatible_sources": compatible_sources,
                     "last_id": last_id,
                     "tidal_instance": provider.instance_id,
@@ -1031,8 +1034,12 @@ class AlbumsController(MediaControllerBase[Album]):
                 f"SELECT rowid AS row_id, item_id, provider_item_id "
                 f"FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
                 "WHERE media_type = 'album' AND provider_domain = :provider_domain "
-                "AND rowid > :last_row_id ORDER BY rowid",
-                {"provider_domain": provider.domain, "last_row_id": last_row_id},
+                "AND lookups_not_found < :attempts AND rowid > :last_row_id ORDER BY rowid",
+                {
+                    "provider_domain": provider.domain,
+                    "last_row_id": last_row_id,
+                    "attempts": LOST_LOOKUP_ATTEMPTS,
+                },
                 limit=_RESTORE_MATCH_BATCH_SIZE,
             )
             if not rows:
@@ -2270,14 +2277,18 @@ class AlbumsController(MediaControllerBase[Album]):
                 provider_item_id,
                 provider.instance_id,
             )
+            await self._count_lost_lookup_miss(db_id, provider.domain, provider_item_id)
             return
         copies = [
             replace(mapping, in_library=False)
             for mapping in prov_album.provider_mappings
             if mapping.available and mapping.provider_instance == provider.instance_id
         ]
-        # an album the service can not play now is looked up again when it next loads
-        if not copies or provider.unloading or not provider.available:
+        if provider.unloading or not provider.available:
+            return
+        if not copies:
+            # an album the service can not play now is looked up again when it next loads
+            await self._count_lost_lookup_miss(db_id, provider.domain, provider_item_id)
             return
         album = await self.get_library_item(db_id)
         if any(mapping.provider_domain == provider.domain for mapping in album.provider_mappings):

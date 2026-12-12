@@ -200,3 +200,6 @@ AUDIO_ANALYSIS_PACK_BATCH_SIZE: Final[int] = 100
 AUDIO_ANALYSIS_PACK_PROGRESS_ROWS: Final[int] = 2000
 # a collapsed collection shows the covers of its first items with a thumb as a stack
 COLLECTION_COVER_COUNT: Final[int] = 3
+# loads of a music service that find no playable copy of a kept item's stored id, after
+# which that id is no longer looked up
+LOST_LOOKUP_ATTEMPTS: Final[int] = 10
