@@ -6,9 +6,9 @@ import asyncio
 import contextlib
 import logging
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import zip_longest
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast, overload
 from urllib.parse import urlencode
 
 import aiohttp
@@ -16,6 +16,7 @@ from music_assistant_models.auth import Scope
 from music_assistant_models.enums import (
     AlbumType,
     ArtistType,
+    EventType,
     ExternalID,
     ImageType,
     ListingType,
@@ -50,6 +51,7 @@ from music_assistant.constants import (
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ARTISTS,
     DB_TABLE_AUDIOBOOK_ARTISTS,
+    DB_TABLE_LOST_PROVIDER_MAPPINGS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_TRACK_ARTISTS,
     EXTERNAL_ID_PROVIDER,
@@ -57,6 +59,7 @@ from music_assistant.constants import (
     VARIOUS_ARTISTS_NAME,
 )
 from music_assistant.controllers.music.constants import (
+    LOST_LOOKUP_ATTEMPTS,
     MATCH_REFERENCE_LIMIT,
     MATCH_SEARCH_LIMIT,
     MAX_LISTING_EXTENSIONS,
@@ -67,7 +70,7 @@ from music_assistant.controllers.music.helpers import (
     provider_mappings_for_update,
 )
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
-from music_assistant.controllers.music.listing_cache import Listing
+from music_assistant.controllers.music.listing_cache import Listing, invalidate_listings
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.collections import has_available_item
 from music_assistant.helpers.compare import (
@@ -107,6 +110,10 @@ if TYPE_CHECKING:
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.providers.musicbrainz import MusicbrainzProvider, MusicBrainzReleaseGroup
     from music_assistant.providers.musicbrainz.listenbrainz import TopRecording
+
+
+# kept artists looked up per database query when their music service returns
+_RESTORE_ARTIST_BATCH_SIZE: Final[int] = 25
 
 
 class ArtistsController(MediaControllerBase[Artist]):
@@ -1765,6 +1772,56 @@ class ArtistsController(MediaControllerBase[Artist]):
                 await self.add_provider_mappings(db_artist.item_id, match)
                 cur_provider_domains.add(provider.domain)
 
+    async def restore_lost_mappings(self, provider: MusicProvider) -> None:
+        """
+        Link kept artists again to the artist they had on this provider's music service.
+
+        Keep library stores the id each kept artist had on the service of the source being
+        removed. When an account of the same service loads, each kept artist without a link
+        on that service is looked up by its id and linked again outside the account's library.
+        The account's own artist sync, which runs at the same time, links the artists the
+        account still follows.
+
+        :param provider: The music provider that has just loaded.
+        """
+        if (
+            not provider.is_streaming_provider
+            or MediaType.ARTIST not in provider.supported_media_types
+        ):
+            return
+        await provider.initialized.wait()
+        last_row_id = 0
+        while True:
+            rows = await self.mass.music.database.get_rows_from_query(
+                "SELECT rowid AS row_id, item_id, provider_item_id "
+                f"FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+                "WHERE media_type = 'artist' AND provider_domain = :provider_domain "
+                "AND lookups_not_found < :attempts AND rowid > :last_row_id ORDER BY rowid",
+                {
+                    "provider_domain": provider.domain,
+                    "last_row_id": last_row_id,
+                    "attempts": LOST_LOOKUP_ATTEMPTS,
+                },
+                limit=_RESTORE_ARTIST_BATCH_SIZE,
+            )
+            if not rows:
+                return
+            for row in rows:
+                if not provider.available or provider.unloading:
+                    return
+                last_row_id = row["row_id"]
+                try:
+                    await self._restore_lost_artist(
+                        row["item_id"], row["provider_item_id"], provider
+                    )
+                except MediaNotFoundError, InvalidDataError:
+                    # this artist only: its id stays for the next load, the others are restored
+                    continue
+                except PROVIDER_FETCH_ERRORS as err:
+                    # a provider failure is not evidence that the artist is gone
+                    self.logger.debug("Restoring lost artist links paused: %s", type(err).__name__)
+                    return
+
     async def get_merged_library_item(self, artist: Artist) -> Artist:
         """
         Return the library artist the given one was merged into, else the given artist.
@@ -2573,6 +2630,67 @@ class ArtistsController(MediaControllerBase[Artist]):
             if track
         )
         return found
+
+    async def _restore_lost_artist(
+        self, db_id: int, provider_item_id: str, provider: MusicProvider
+    ) -> None:
+        """
+        Link a kept artist to the artist it lost on the provider's music service, if still there.
+
+        :param db_id: The library id of the kept artist.
+        :param provider_item_id: The artist's stored id on the service.
+        :param provider: The music provider that has just loaded.
+        """
+        try:
+            artist = await self.get_library_item(db_id)
+        except MediaNotFoundError:
+            await self._forget_lost_artist_ids(db_id, provider.domain)
+            return
+        if any(mapping.provider_domain == provider.domain for mapping in artist.provider_mappings):
+            # the returning account's sync linked it already
+            await self._forget_lost_artist_ids(db_id, provider.domain)
+            return
+        try:
+            prov_artist = await provider.get_artist(provider_item_id)
+        except MediaNotFoundError:
+            # another account of the service, with another region, may still have it
+            await self._count_lost_lookup_miss(db_id, provider.domain, provider_item_id)
+            return
+        copies = [
+            replace(mapping, in_library=False)
+            for mapping in prov_artist.provider_mappings
+            if mapping.available and mapping.provider_instance == provider.instance_id
+        ]
+        if provider.unloading or not provider.available:
+            return
+        if not copies:
+            await self._count_lost_lookup_miss(db_id, provider.domain, provider_item_id)
+            return
+        artist = await self.get_library_item(db_id)
+        if any(mapping.provider_domain == provider.domain for mapping in artist.provider_mappings):
+            await self._forget_lost_artist_ids(db_id, provider.domain)
+            return
+        # an artist another library artist holds is left out: the two are never merged
+        added = await self.add_unclaimed_provider_mappings(db_id, copies, include_siblings=False)
+        await self._forget_lost_artist_ids(db_id, provider.domain)
+        if not added:
+            return
+        updated = await self.get_library_item(db_id)
+        await invalidate_listings(self.mass, updated)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
+
+    async def _forget_lost_artist_ids(self, db_id: int, provider_domain: str) -> None:
+        """
+        Forget the ids a kept artist had on a music service.
+
+        :param db_id: The library id of the kept artist.
+        :param provider_domain: The domain of the music service.
+        """
+        await self.mass.music.database.execute_write(
+            f"DELETE FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} WHERE media_type = 'artist' "
+            "AND item_id = :item_id AND provider_domain = :provider_domain",
+            {"item_id": db_id, "provider_domain": provider_domain},
+        )
 
 
 _SHORT_FORM_TYPES = {AlbumType.SINGLE, AlbumType.EP}

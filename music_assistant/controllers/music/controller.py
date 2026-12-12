@@ -72,6 +72,7 @@ from music_assistant_models.player import PlayerSource
 from music_assistant_models.playlog_update import PlaylogUpdate
 
 from music_assistant.constants import (
+    CONF_CORE,
     CONF_ENTRY_LIBRARY_SYNC_BACK,
     CONF_PROVIDERS,
     DB_TABLE_ALBUM_TRACKS,
@@ -101,6 +102,7 @@ from music_assistant.controllers.music.constants import (
     DB_SCHEMA_VERSION,
     INITIAL_SYNC_DELAY,
     LIVE_SOURCES_BROWSE_SCHEME,
+    LOST_LOOKUP_ATTEMPTS,
     MUSIC_SYNC_COMPLETION_CHECK_TASK_ID,
     NON_LIBRARY_MEDIA_TYPES,
     PROVIDER_GROUP_BROWSE_PREFIX,
@@ -554,6 +556,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             self.mass.config.get_raw_core_config_value(self.domain, CONF_DELETED_PROVIDERS, []),
         ):
             await self.cleanup_provider(removed_provider)
+        self._forget_removed_source_settings()
         self._register_database_cleanup_task()
         self._register_library_backup_task()
         self._register_provider_mapping_correction_task()
@@ -2900,9 +2903,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if errors == 0:
             # cleanup successful, remove from the deleted_providers setting
             self.logger.info("Provider %s removed from library", provider_instance)
-            self.mass.config.set_raw_core_config_value(
-                self.domain, f"discard_library_{provider_instance}", None
-            )
+            self._forget_discard_choice(provider_instance)
             deleted_providers.remove(provider_instance)
             self.mass.config.set_raw_core_config_value(
                 self.domain, CONF_DELETED_PROVIDERS, deleted_providers
@@ -4994,19 +4995,145 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             await self._remove_provider_mappings_from_library(instance)
 
     async def _restore_album_matches(self, provider: MusicProvider) -> None:
-        """Link kept albums again to the music service of a provider that has just loaded."""
+        """
+        Link kept music again to the music service of a provider that has just loaded.
+
+        When there was something to look up, a summary of what was linked again and what
+        was not found is shown as a finished background task.
+
+        :param provider: The music provider that has just loaded.
+        """
         await self._repair_removed_source_links(provider.domain)
+        waiting = await self._lost_item_ids(provider.domain, LOST_LOOKUP_ATTEMPTS)
         await self.albums.restore_lost_mappings(provider)
         if provider.domain == "tidal":
             await self.albums.restore_tidal_matches(provider)
         await self.tracks.restore_lost_mappings(provider)
+        await self.artists.restore_lost_mappings(provider)
+        if any(waiting.values()) and provider.available and not provider.unloading:
+            await self._report_restored_links(provider, waiting)
+
+    async def _lost_item_ids(
+        self, provider_domain: str, attempts: int | None = None
+    ) -> dict[str, set[int]]:
+        """
+        Return the kept albums, tracks and artists with a stored id on a music service.
+
+        :param provider_domain: The domain of the music service.
+        :param attempts: Only the ids looked up fewer times than this, or all when None.
+        :return: The library ids per media type.
+        """
+        rows = await self.database.get_rows_from_query(
+            f"SELECT DISTINCT media_type, item_id FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+            "WHERE provider_domain = :provider_domain "
+            "AND media_type IN ('album', 'track', 'artist') "
+            "AND (:attempts IS NULL OR lookups_not_found < :attempts)",
+            {"provider_domain": provider_domain, "attempts": attempts},
+            limit=0,
+        )
+        found: dict[str, set[int]] = {"album": set(), "track": set(), "artist": set()}
+        for row in rows:
+            found[row["media_type"]].add(row["item_id"])
+        return found
+
+    async def _report_restored_links(
+        self, provider: MusicProvider, waiting: dict[str, set[int]]
+    ) -> None:
+        """
+        Show what a returning music service linked again of the kept music looked up.
+
+        :param provider: The music provider that has just loaded.
+        :param waiting: The library ids per media type that were looked up.
+        """
+        remaining = await self._lost_item_ids(provider.domain)
+        lines: list[str] = []
+        for media_type, label in (("album", "albums"), ("track", "tracks"), ("artist", "artists")):
+            if not (looked_up := waiting[media_type]):
+                continue
+            linked_rows = await self.database.get_rows_from_query(
+                f"SELECT DISTINCT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+                "WHERE media_type = :media_type AND provider_domain = :provider_domain",
+                {"media_type": media_type, "provider_domain": provider.domain},
+                limit=0,
+            )
+            linked = {row["item_id"] for row in linked_rows}
+            relinked = len((looked_up - remaining[media_type]) & linked)
+            not_found = len(looked_up & remaining[media_type])
+            lines.append(f"- {label.capitalize()}: {relinked} linked again, {not_found} not found")
+        summary = (
+            f"Kept music linked again to {provider.name}:\n\n" + "\n".join(lines) + "\n\n"
+            "What was not found stays in the library and can be matched by hand. "
+            "It is looked up again the next time the service loads."
+        )
+        self.logger.info("%s", summary.replace("\n\n", " ").replace("\n", " "))
+
+        async def _show_summary() -> None:
+            self.mass.tasks.set_current_task_report(summary)
+
+        self.mass.tasks.run_background_task(
+            name=f"Kept music linked again to {provider.name}",
+            handler=_show_summary,
+            task_id=f"restored_links_report_{provider.instance_id}",
+            allow_cancel=False,
+            priority=True,
+        )
+
+    def _forget_discard_choice(self, provider_instance: str) -> None:
+        """
+        Forget whether the library of a removed music source was kept.
+
+        :param provider_instance: The instance id of the removed source.
+        """
+        self.mass.config.remove(
+            f"{CONF_CORE}/{self.domain}/values/discard_library_{provider_instance}"
+        )
+
+    def _forget_removed_source_settings(self) -> None:
+        """
+        Forget the settings that music sources removed earlier left behind.
+
+        A finished removal leaves an empty Keep library choice, and a removal that stopped
+        the source's syncs first kept their schedule state. Neither is used again: a source
+        added again gets a new instance id.
+        """
+        pending = set(
+            cast(
+                "list[str]",
+                self.mass.config.get_raw_core_config_value(self.domain, CONF_DELETED_PROVIDERS, []),
+            )
+        )
+
+        def _is_gone(instance: str) -> bool:
+            return instance not in pending and not self.mass.config.get(
+                f"{CONF_PROVIDERS}/{instance}"
+            )
+
+        values = self.mass.config.get(f"{CONF_CORE}/{self.domain}/values", {}) or {}
+        for key in [key for key in values if key.startswith("discard_library_")]:
+            if _is_gone(key.removeprefix("discard_library_")):
+                self._forget_discard_choice(key.removeprefix("discard_library_"))
+        # the longest first, so a media type ending in another one's name is not cut short
+        media_types = sorted(
+            (f"_{media_type.value}" for media_type in MediaType), key=len, reverse=True
+        )
+        states = self.mass.config.get(f"{CONF_CORE}/tasks/scheduled_task_states", {}) or {}
+        for task_id in [task_id for task_id in states if task_id.startswith("music_sync_")]:
+            instance = task_id.removeprefix("music_sync_")
+            for suffix in media_types:
+                if instance.endswith(suffix):
+                    instance = instance.removesuffix(suffix)
+                    break
+            else:
+                continue
+            if _is_gone(instance):
+                self.mass.tasks.unregister_scheduled_task(task_id, clear_persisted_state=True)
 
     async def _remember_lost_links(self, provider_instance: str) -> None:
         """
         Store the service ids of what a source being removed leaves in the library.
 
-        A service's catalog ids hold for every account, so a kept album or track can be found
-        again by the id it had here when the service returns, under any account. A saved
+        A service's catalog ids hold for every account, so a kept album, track or artist can
+        be found again by the id it had here when the service returns, under any account. A saved
         playlist converted to a local copy remembers its service id too, so a returning
         account's sync recognizes the copy and does not import the playlist a second time.
         The caller commits.
@@ -5019,7 +5146,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             "SELECT DISTINCT p.media_type, p.item_id, p.provider_domain, p.provider_item_id "
             f"FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
             "WHERE p.provider_instance = :provider_instance AND ("
-            "(p.media_type IN ('album', 'track') AND EXISTS "
+            "(p.media_type IN ('album', 'track', 'artist') AND EXISTS "
             f"(SELECT 1 FROM {DB_TABLE_LIBRARY_RETENTION} r "
             "WHERE r.media_type = p.media_type AND r.item_id = p.item_id)) "
             "OR (p.media_type = 'playlist' AND EXISTS "

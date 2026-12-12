@@ -562,8 +562,12 @@ class TasksController(CoreController):
 
         Returns the cancelled asyncio task if one was still running, so callers can wait
         for it to unwind. Final bookkeeping for such a task happens in _finalize_task_run.
+        The persisted state of a task that is no longer registered is cleared too, as a task
+        unregistered earlier with its state kept leaves that state behind otherwise.
         """
         if not (managed := self._tasks.get(task_id)):
+            if clear_persisted_state:
+                self._clear_scheduled_task_state(task_id)
             return None
         managed.removed = True
         managed.clear_persisted_state_on_remove = clear_persisted_state

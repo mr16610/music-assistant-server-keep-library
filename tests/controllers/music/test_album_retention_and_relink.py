@@ -1187,9 +1187,10 @@ async def _remove_source(mass: MusicAssistant, instance: str, domain: str, keep:
 
 
 async def _lost_links(mass: MusicAssistant) -> set[tuple[int, str, str]]:
-    """Return the lost links stored for kept albums."""
+    """Return the lost links stored for kept albums, tracks and playlists (not artists)."""
     rows = await mass.music.database.get_rows_from_query(
-        f"SELECT item_id, provider_domain, provider_item_id FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS}"
+        f"SELECT item_id, provider_domain, provider_item_id FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+        "WHERE media_type != 'artist'"
     )
     return {(row["item_id"], row["provider_domain"], row["provider_item_id"]) for row in rows}
 
@@ -2434,3 +2435,200 @@ async def test_a_library_from_before_the_count_gets_it_at_startup(mass: MusicAss
         f"SELECT provider_item_id, lookups_not_found FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS}"
     )
     assert [(row["provider_item_id"], row["lookups_not_found"]) for row in rows] == [("x", 0)]
+
+
+def _saved_artist(instance: str, domain: str) -> Artist:
+    """Build an artist the account follows."""
+    return Artist(
+        item_id="gerry-rafferty",
+        provider=instance,
+        name="Gerry Rafferty",
+        provider_mappings={
+            ProviderMapping(
+                item_id="gerry-rafferty",
+                provider_domain=domain,
+                provider_instance=instance,
+                available=True,
+                in_library=True,
+            )
+        },
+    )
+
+
+def _artist_service(instance: str, domain: str, artists: list[Artist]) -> MagicMock:
+    """Create a returning streaming service that can look up artists by id."""
+    by_id = {artist.item_id: artist for artist in artists}
+    service = _track_service(instance, domain, [])
+
+    async def get_artist(prov_artist_id: str) -> Artist:
+        if prov_artist_id not in by_id:
+            raise MediaNotFoundError(f"Artist {prov_artist_id} not found on {instance}")
+        return by_id[prov_artist_id]
+
+    service.get_artist = AsyncMock(side_effect=get_artist)
+    return service
+
+
+@pytest.mark.parametrize("case", ["match", "gone", "linked", "unavailable"])
+async def test_kept_artist_is_linked_again_when_its_service_returns(
+    mass: MusicAssistant, case: str
+) -> None:
+    """A kept artist is looked up by the id it had on the service and linked again."""
+    saved = await mass.music.artists.add_item_to_library(_saved_artist(TIDAL_INSTANCE, "tidal"))
+    artist_id = int(saved.item_id)
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    assert await _lost_ids(mass, "artist") == {(artist_id, "tidal", "gerry-rafferty")}
+
+    found = _saved_artist(NEW_TIDAL_INSTANCE, "tidal")
+    found.provider_mappings = {
+        replace(mapping, in_library=False) for mapping in found.provider_mappings
+    }
+    linked = None
+    if case == "linked":
+        linked = ProviderMapping(
+            item_id="gerry-rafferty-2",
+            provider_domain="tidal",
+            provider_instance=NEW_TIDAL_INSTANCE,
+            available=True,
+            in_library=True,
+        )
+        await mass.music.artists.add_provider_mappings(artist_id, [linked])
+    tidal = _artist_service(NEW_TIDAL_INSTANCE, "tidal", [] if case == "gone" else [found])
+    if case == "unavailable":
+        tidal.get_artist.side_effect = ProviderUnavailableError("Tidal is down")
+
+    await mass.music.artists.restore_lost_mappings(tidal)
+
+    artist = await mass.music.artists.get_library_item(artist_id)
+    if case == "match":
+        (mapping,) = artist.provider_mappings
+        assert (mapping.provider_instance, mapping.item_id) == (
+            NEW_TIDAL_INSTANCE,
+            "gerry-rafferty",
+        )
+        assert not mapping.in_library
+        assert await _lost_ids(mass, "artist") == set()
+        assert await mass.music.artists.is_retained(artist_id)
+        return
+    if case == "linked":
+        assert artist.provider_mappings == {linked}
+        tidal.get_artist.assert_not_awaited()
+        assert await _lost_ids(mass, "artist") == set()
+        return
+    assert not artist.provider_mappings
+    assert await _lost_ids(mass, "artist") == {(artist_id, "tidal", "gerry-rafferty")}
+    rows = await mass.music.database.get_rows_from_query(
+        f"SELECT lookups_not_found FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+        "WHERE media_type = 'artist'"
+    )
+    # a service that is down did not say the artist is gone
+    assert [row["lookups_not_found"] for row in rows] == [1 if case == "gone" else 0]
+
+
+async def _relink_report(mass: MusicAssistant, instance: str) -> str | None:
+    """Return the report of the relink summary task, once it has run."""
+    task_id = f"restored_links_report_{instance}"
+    for _ in range(200):
+        with contextlib.suppress(InvalidDataError):
+            task = mass.tasks.get_task(task_id)
+            if task.report and task.finished_at:
+                return task.report
+        await asyncio.sleep(0.01)
+    return None
+
+
+async def test_a_returning_service_shows_what_it_linked_again(mass: MusicAssistant) -> None:
+    """After the lookups a summary counts what was linked again and what was not found."""
+    album = await mass.music.albums.add_item_to_library(
+        _make_album("tidal-release", TIDAL_INSTANCE, "tidal", "Reckless", "Bryan Adams")
+    )
+    await mass.music.tracks.add_item_to_library(_saved_track(TIDAL_INSTANCE, "tidal"))
+    await mass.music.artists.add_item_to_library(_saved_artist(TIDAL_INSTANCE, "tidal"))
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    mass.config.set(f"{CONF_PROVIDERS}/{NEW_TIDAL_INSTANCE}", {"domain": "tidal", "type": "music"})
+    found_artist = _saved_artist(NEW_TIDAL_INSTANCE, "tidal")
+    found_artist.provider_mappings = {
+        replace(mapping, in_library=False) for mapping in found_artist.provider_mappings
+    }
+    # the album and the followed artist are still on the service, the track is gone
+    tidal = _artist_service(NEW_TIDAL_INSTANCE, "tidal", [found_artist])
+    returned = _make_album(
+        "tidal-release", NEW_TIDAL_INSTANCE, "tidal", "Reckless", "Bryan Adams", in_library=False
+    )
+    tidal.get_album = AsyncMock(return_value=returned)
+    tidal.get_album_tracks = AsyncMock(return_value=[])
+
+    with patch.object(mass.music.albums, "restore_tidal_matches", new_callable=AsyncMock):
+        await mass.music._restore_album_matches(tidal)
+
+    report = await _relink_report(mass, NEW_TIDAL_INSTANCE)
+    assert report is not None
+    assert "Albums: 1 linked again, 0 not found" in report
+    assert "Tracks: 0 linked again, 1 not found" in report
+    # the album's own artist, followed in the account too, is not on the service
+    assert "Artists: 1 linked again, 1 not found" in report
+    assert (await mass.music.albums.get_library_item(album.item_id)).provider_mappings
+
+    # a later load with nothing to look up shows no new summary
+    await _restore_until_given_up(mass, "track", tidal, LOST_LOOKUP_ATTEMPTS)
+    for _ in range(LOST_LOOKUP_ATTEMPTS):
+        await mass.music.artists.restore_lost_mappings(tidal)
+    with (
+        patch.object(mass.music.albums, "restore_tidal_matches", new_callable=AsyncMock),
+        patch.object(mass.music, "_report_restored_links", new_callable=AsyncMock) as report_mock,
+    ):
+        await mass.music._restore_album_matches(tidal)
+    report_mock.assert_not_awaited()
+
+
+async def test_removing_a_source_leaves_no_settings_behind(mass: MusicAssistant) -> None:
+    """A removed source's sync schedules and Keep library choice are not kept."""
+    states_key = "core/tasks/scheduled_task_states"
+    sync_state = {"status": "success", "schedule_enabled": True}
+    mass.config.set(
+        states_key,
+        {
+            f"music_sync_{TIDAL_INSTANCE}_track": sync_state,
+            f"music_sync_{TIDAL_INSTANCE}_playlist": sync_state,
+        },
+    )
+
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+
+    assert mass.config.get(states_key, {}) == {}
+    values = mass.config.get("core/music/values", {})
+    assert f"discard_library_{TIDAL_INSTANCE}" not in values
+
+
+async def test_settings_of_sources_removed_earlier_are_forgotten_at_startup(
+    mass: MusicAssistant,
+) -> None:
+    """Leftovers of removed sources go, those of configured or pending sources stay."""
+    states_key = "core/tasks/scheduled_task_states"
+    sync_state = {"status": "success", "schedule_enabled": True}
+    mass.config.set(f"{CONF_PROVIDERS}/{SPOTIFY_INSTANCE}", {"domain": "spotify", "type": "music"})
+    mass.config.set_raw_core_config_value("music", CONF_DELETED_PROVIDERS, [APPLE_INSTANCE])
+    mass.config.set(
+        states_key,
+        {
+            f"music_sync_{TIDAL_INSTANCE}_track": sync_state,
+            f"music_sync_{SPOTIFY_INSTANCE}_track": sync_state,
+            f"music_sync_{APPLE_INSTANCE}_album": sync_state,
+            "music_library_backup": sync_state,
+        },
+    )
+    for instance in (TIDAL_INSTANCE, SPOTIFY_INSTANCE, APPLE_INSTANCE):
+        mass.config.set_raw_core_config_value("music", f"discard_library_{instance}", None)
+
+    mass.music._forget_removed_source_settings()
+
+    assert set(mass.config.get(states_key, {})) == {
+        f"music_sync_{SPOTIFY_INSTANCE}_track",
+        f"music_sync_{APPLE_INSTANCE}_album",
+        "music_library_backup",
+    }
+    values = mass.config.get("core/music/values", {})
+    assert {key for key in values if key.startswith("discard_library_")} == {
+        f"discard_library_{SPOTIFY_INSTANCE}",
+        f"discard_library_{APPLE_INSTANCE}",
+    }
