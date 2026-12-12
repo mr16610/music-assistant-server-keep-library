@@ -2240,6 +2240,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     prov_item.provider_mappings,
                 )
                 db_id = int(library_item.item_id) if library_item else None
+                if not library_item and await self.mass.music.playlists.has_kept_copy(prov_item):
+                    # the local copy kept when this service was removed is its library entry
+                    continue
                 # batch all writes for this item into a single commit
                 async with self.mass.music.database.deferred_commit():
                     if not library_item:

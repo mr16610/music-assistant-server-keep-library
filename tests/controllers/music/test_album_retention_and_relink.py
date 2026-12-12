@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -1452,3 +1453,385 @@ async def test_links_to_deleted_accounts_are_repaired_when_the_service_loads(
     # a job still holding a copy with the dead link does not bring it back
     await mass.music.albums.update_item_in_library(kept.item_id, kept)
     assert dead not in instances(await mass.music.albums.get_library_item(kept.item_id))
+
+
+NEW_SPOTIFY_INSTANCE = "spotify--NewAccount"
+
+
+async def _lost_ids(mass: MusicAssistant, media_type: str) -> set[tuple[int, str, str]]:
+    """Return the stored service ids of one media type."""
+    rows = await mass.music.database.get_rows_from_query(
+        f"SELECT item_id, provider_domain, provider_item_id FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+        "WHERE media_type = :media_type",
+        {"media_type": media_type},
+    )
+    return {(row["item_id"], row["provider_domain"], row["provider_item_id"]) for row in rows}
+
+
+def _provider_playlist(
+    item_id: str, instance: str, domain: str, name: str, translation_key: str | None = None
+) -> Playlist:
+    """Build a saved playlist as a music service lists it."""
+    return Playlist(
+        item_id=item_id,
+        provider=instance,
+        name=name,
+        translation_key=translation_key,
+        provider_mappings={
+            ProviderMapping(
+                item_id=item_id,
+                provider_instance=instance,
+                provider_domain=domain,
+                in_library=True,
+            )
+        },
+    )
+
+
+async def _remove_source_keeping_playlists(
+    mass: MusicAssistant, instance: str, domain: str, keep: bool
+) -> MagicMock:
+    """Remove a source whose saved playlists are converted to local copies, without network."""
+    created = 0
+
+    def local_playlist(name: str) -> Playlist:
+        nonlocal created
+        created += 1
+        return Playlist(
+            item_id=f"local-{created}",
+            provider="builtin",
+            name=name,
+            is_editable=True,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=f"local-{created}",
+                    provider_instance="builtin",
+                    provider_domain="builtin",
+                )
+            },
+        )
+
+    async def create_playlist(name: str, *_args: Any) -> Playlist:
+        return local_playlist(name)
+
+    async def iter_tracks(*_args: Any, **_kwargs: Any) -> Any:
+        for _ in ():
+            yield _
+
+    builtin = MagicMock(spec=BuiltinProvider)
+    builtin.create_playlist = AsyncMock(side_effect=create_playlist)
+    playlists = mass.music.playlists
+    mass.config.set(
+        f"{CONF_PROVIDERS}/{instance}", {"domain": domain, "type": ProviderType.MUSIC.value}
+    )
+    with (
+        patch.object(playlists, "_playlist_provider", return_value=MagicMock()),
+        patch.object(playlists, "iter_tracks", side_effect=iter_tracks),
+        patch.object(
+            mass,
+            "get_provider",
+            side_effect=lambda *args, **_kwargs: builtin if args[0] == "builtin" else None,
+        ),
+        patch.object(mass.webserver.auth, "cleanup_user_shortcuts", new_callable=AsyncMock),
+    ):
+        await mass.config.remove_provider_config(instance, keep_library=keep)
+    return builtin
+
+
+async def _sync_playlists(
+    mass: MusicAssistant, instance: str, domain: str, listed: list[Playlist]
+) -> set[int]:
+    """Run a music service's playlist library sync and return the library ids it holds."""
+    provider = MusicProvider.__new__(MusicProvider)
+    provider.mass = mass
+    provider.config = MagicMock(instance_id=instance, get_value=MagicMock(return_value=[]))
+    provider.manifest = MagicMock(domain=domain)
+    provider.logger = MagicMock()
+
+    async def get_library_playlists() -> Any:
+        for playlist in listed:
+            yield playlist
+
+    def fail(_media_type: MediaType, _item_ref: str | None, err: Exception) -> None:
+        raise err
+
+    with patch.multiple(
+        provider,
+        get_library_playlists=get_library_playlists,
+        _update_sync_task_item_status=MagicMock(),
+        _handle_sync_item_failure=MagicMock(side_effect=fail),
+    ):
+        return await provider._sync_library_playlists()
+
+
+@pytest.mark.parametrize("case", ["returns", "copy_deleted", "discard"])
+async def test_a_kept_playlist_is_not_imported_again_when_its_service_returns(
+    mass: MusicAssistant, case: str
+) -> None:
+    """The local copy stays the playlist's one library entry; Liked Songs is not copied."""
+    playlists = mass.music.playlists
+    saved = await playlists.add_item_to_library(
+        _provider_playlist("road-trip", SPOTIFY_INSTANCE, "spotify", "Road trip")
+    )
+    liked = await playlists.add_item_to_library(
+        _provider_playlist(
+            f"liked_songs-{SPOTIFY_INSTANCE}",
+            SPOTIFY_INSTANCE,
+            "spotify",
+            "Liked Songs",
+            translation_key="liked_songs",
+        )
+    )
+    keep = case != "discard"
+
+    builtin = await _remove_source_keeping_playlists(mass, SPOTIFY_INSTANCE, "spotify", keep)
+
+    with pytest.raises(MediaNotFoundError):
+        await playlists.get_library_item(liked.item_id)
+    if keep:
+        builtin.create_playlist.assert_awaited_once_with("Road trip", {MediaType.TRACK})
+        assert await _lost_ids(mass, "playlist") == {(int(saved.item_id), "spotify", "road-trip")}
+    else:
+        builtin.create_playlist.assert_not_awaited()
+        assert await _lost_ids(mass, "playlist") == set()
+    if case == "copy_deleted":
+        await playlists.remove_item_from_library(saved.item_id)
+        assert await _lost_ids(mass, "playlist") == set()
+
+    # a returning account, the same one or another, always loads as a new instance
+    instance = NEW_SPOTIFY_INSTANCE
+    returning = _provider_playlist("road-trip", instance, "spotify", "Road trip")
+    synced = await _sync_playlists(mass, instance, "spotify", [returning])
+
+    imported = await playlists.get_library_item_by_prov_mappings(returning.provider_mappings)
+    if case == "returns":
+        assert imported is None
+        assert synced == set()
+        copy = await playlists.get_library_item(saved.item_id)
+        assert {mapping.provider_domain for mapping in copy.provider_mappings} == {"builtin"}
+    else:
+        assert imported is not None
+        assert synced == {int(imported.item_id)}
+    # a second sync changes nothing
+    assert await _sync_playlists(mass, instance, "spotify", [returning]) == synced
+
+
+async def test_a_kept_playlist_does_not_hide_a_same_named_playlist(mass: MusicAssistant) -> None:
+    """Only the copied service playlist is recognized, never another one with its name."""
+    playlists = mass.music.playlists
+    await playlists.add_item_to_library(
+        _provider_playlist("road-trip", SPOTIFY_INSTANCE, "spotify", "Road trip")
+    )
+    await _remove_source_keeping_playlists(mass, SPOTIFY_INSTANCE, "spotify", keep=True)
+
+    other = _provider_playlist("another-road-trip", NEW_SPOTIFY_INSTANCE, "spotify", "Road trip")
+    synced = await _sync_playlists(mass, NEW_SPOTIFY_INSTANCE, "spotify", [other])
+
+    imported = await playlists.get_library_item_by_prov_mappings(other.provider_mappings)
+    assert imported is not None
+    assert synced == {int(imported.item_id)}
+
+
+def _saved_track(instance: str, domain: str) -> Track:
+    """Build a saved track whose album is not saved."""
+    album = _make_album(
+        "album-of-baker-street",
+        instance,
+        domain,
+        "City to City",
+        "Gerry Rafferty",
+        in_library=False,
+    )
+    return _make_track(
+        "baker-street", "Baker Street", album, list(album.artists), [(instance, domain, True)]
+    )
+
+
+def _track_service(instance: str, domain: str, tracks: list[Track]) -> MagicMock:
+    """Create a returning streaming service that can look up tracks by id."""
+    by_id = {track.item_id: track for track in tracks}
+    service = _make_fake_streaming_provider(instance, domain, domain.title(), [])
+
+    async def get_track(prov_track_id: str) -> Track:
+        if prov_track_id not in by_id:
+            raise MediaNotFoundError(f"Track {prov_track_id} not found on {instance}")
+        return by_id[prov_track_id]
+
+    service.get_track = AsyncMock(side_effect=get_track)
+    service.initialized = asyncio.Event()
+    service.initialized.set()
+    service.unloading = False
+    return service
+
+
+@pytest.mark.parametrize(
+    "case", ["match", "gone", "unplayable", "claimed", "linked", "unavailable", "discard"]
+)
+async def test_kept_track_is_linked_again_when_its_service_returns(
+    mass: MusicAssistant, case: str
+) -> None:
+    """A kept track is looked up by the id it had on the service and linked again."""
+    saved = await mass.music.tracks.add_item_to_library(_saved_track(TIDAL_INSTANCE, "tidal"))
+    track_id = int(saved.item_id)
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=case != "discard")
+    if case == "discard":
+        with pytest.raises(MediaNotFoundError):
+            await mass.music.tracks.get_library_item(track_id)
+        assert await _lost_ids(mass, "track") == set()
+        return
+    assert await _lost_ids(mass, "track") == {(track_id, "tidal", "baker-street")}
+
+    found = _saved_track(NEW_TIDAL_INSTANCE, "tidal")
+    found.provider_mappings = {
+        replace(mapping, in_library=False, available=case != "unplayable")
+        for mapping in found.provider_mappings
+    }
+    claimed = None
+    if case == "claimed":
+        other = _saved_track(NEW_TIDAL_INSTANCE, "tidal")
+        other.name = "Another recording"
+        other.provider_mappings = set(found.provider_mappings)
+        claimed = await mass.music.tracks.add_item_to_library(other)
+    linked = None
+    if case == "linked":
+        linked = ProviderMapping(
+            item_id="baker-street-remaster",
+            provider_domain="tidal",
+            provider_instance=NEW_TIDAL_INSTANCE,
+            available=True,
+            in_library=True,
+        )
+        await mass.music.tracks.add_provider_mappings(track_id, [linked])
+    tidal = _track_service(NEW_TIDAL_INSTANCE, "tidal", [] if case == "gone" else [found])
+    if case == "unavailable":
+        tidal.get_track.side_effect = ProviderUnavailableError("Tidal is down")
+
+    await mass.music.tracks.restore_lost_mappings(tidal)
+
+    track = await mass.music.tracks.get_library_item(track_id)
+    if case == "match":
+        (mapping,) = track.provider_mappings
+        assert (mapping.provider_instance, mapping.item_id) == (NEW_TIDAL_INSTANCE, "baker-street")
+        assert mapping.available
+        assert not mapping.in_library
+        assert await _lost_ids(mass, "track") == set()
+        # the kept track stays in the library listing
+        listed = await mass.music.tracks.library_items(limit=50)
+        assert track_id in {int(item.item_id) for item in listed}
+        return
+    if case in ("unplayable", "unavailable", "gone"):
+        assert await _lost_ids(mass, "track") == {(track_id, "tidal", "baker-street")}
+    else:
+        assert await _lost_ids(mass, "track") == set()
+    if case == "linked":
+        assert track.provider_mappings == {linked}
+        tidal.get_track.assert_not_awaited()
+    else:
+        assert not track.provider_mappings
+    if claimed:
+        assert (
+            await mass.music.tracks.get_library_item(claimed.item_id)
+        ).provider_mappings == claimed.provider_mappings
+
+
+async def test_the_track_restore_waits_for_the_returning_accounts_track_sync(
+    mass: MusicAssistant,
+) -> None:
+    """Tracks the account still saves are linked by its sync, so the lookup waits for it."""
+    saved = await mass.music.tracks.add_item_to_library(_saved_track(TIDAL_INSTANCE, "tidal"))
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    tidal = _track_service(NEW_TIDAL_INSTANCE, "tidal", [_saved_track(NEW_TIDAL_INSTANCE, "tidal")])
+    running = MagicMock(finished_at=None)
+    finished = MagicMock(finished_at=datetime.now(UTC) + timedelta(seconds=5))
+
+    async def sync_links_it(*_args: Any) -> None:
+        # the account's own sync matched the kept track by its metadata
+        await mass.music.tracks.add_provider_mappings(
+            saved.item_id,
+            [
+                ProviderMapping(
+                    item_id="baker-street",
+                    provider_domain="tidal",
+                    provider_instance=NEW_TIDAL_INSTANCE,
+                    in_library=True,
+                )
+            ],
+        )
+
+    with (
+        patch.object(
+            mass.tasks, "get_tasks_by_metadata", side_effect=[[running], [finished]]
+        ) as get_tasks,
+        patch("music_assistant.controllers.music.media.tracks._TRACK_SYNC_POLL_INTERVAL", 0),
+        patch(
+            "music_assistant.controllers.music.media.tracks.asyncio.sleep",
+            side_effect=sync_links_it,
+        ),
+    ):
+        await mass.music.tracks.restore_lost_mappings(tidal)
+
+    assert get_tasks.call_count == 2
+    assert get_tasks.call_args.kwargs == {
+        "task_domain": "music_sync",
+        "provider_instance": NEW_TIDAL_INSTANCE,
+        "media_type": "track",
+    }
+    tidal.get_track.assert_not_awaited()
+    assert await _lost_ids(mass, "track") == set()
+
+
+async def test_database_cleanup_keeps_stored_ids_of_items_that_still_exist(
+    mass: MusicAssistant,
+) -> None:
+    """Each stored service id is checked against the items of its own media type."""
+    album = await mass.music.albums.add_item_to_library(
+        _make_album("tidal-release", TIDAL_INSTANCE, "tidal", "Remain in Light", "Talking Heads")
+    )
+    # more tracks and playlists than albums, so their ids are no album ids
+    for number in range(3):
+        extra = _saved_track(TIDAL_INSTANCE, "tidal")
+        extra.item_id = extra.name = f"extra-{number}"
+        extra.provider_mappings = {
+            replace(mapping, item_id=extra.item_id) for mapping in extra.provider_mappings
+        }
+        track = await mass.music.tracks.add_item_to_library(extra)
+        playlist = await mass.music.playlists.add_item_to_library(
+            _provider_playlist(f"list-{number}", TIDAL_INSTANCE, "tidal", f"List {number}")
+        )
+    assert int(track.item_id) not in {
+        int(album.item_id) for album in await mass.music.albums.library_items()
+    }
+    assert int(playlist.item_id) not in {
+        int(album.item_id) for album in await mass.music.albums.library_items()
+    }
+    rows = {
+        ("album", int(album.item_id), "tidal-release"),
+        ("track", int(track.item_id), "extra-2"),
+        ("playlist", int(playlist.item_id), "list-2"),
+        ("track", 999999, "gone-track"),
+        ("playlist", 999998, "gone-playlist"),
+        ("album", 999997, "gone-album"),
+    }
+    for media_type, item_id, provider_item_id in rows:
+        await mass.music.database.insert(
+            DB_TABLE_LOST_PROVIDER_MAPPINGS,
+            {
+                "media_type": media_type,
+                "item_id": item_id,
+                "provider_domain": "tidal",
+                "provider_item_id": provider_item_id,
+            },
+        )
+
+    await mass.music._cleanup_database()
+
+    kept = {
+        (media_type, *row[::2])
+        for media_type in ("album", "track", "playlist")
+        for row in await _lost_ids(mass, media_type)
+    }
+    assert kept == {
+        ("album", int(album.item_id), "tidal-release"),
+        ("track", int(track.item_id), "extra-2"),
+        ("playlist", int(playlist.item_id), "list-2"),
+    }

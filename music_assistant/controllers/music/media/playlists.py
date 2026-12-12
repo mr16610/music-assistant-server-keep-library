@@ -47,6 +47,7 @@ from music_assistant_models.media_items import (
 
 from music_assistant.constants import (
     DB_TABLE_FAVORITES,
+    DB_TABLE_LOST_PROVIDER_MAPPINGS,
     DB_TABLE_PLAYLISTS,
     DB_TABLE_PROVIDER_MAPPINGS,
     EXTERNAL_ID_PROVIDER,
@@ -116,6 +117,10 @@ _PROVIDER_PLAYLIST_ADD_BATCH_SIZE: Final[int] = 100
 _MIGRATION_REPORT_DETAIL_LIMIT: Final[int] = 200
 _MIGRATION_RESOLVE_BATCH_SIZE: Final[int] = 5
 _MIGRATION_VERIFY_RETRY_DELAYS: Final[tuple[int, ...]] = (1, 2, 4)
+# the playlists a service builds from the account's saved tracks (Spotify's Liked Songs,
+# Tidal's Favorite Tracks): Keep library keeps those tracks themselves, so a copy of the
+# playlist would only repeat them, once more at every removal
+_SAVED_TRACKS_PLAYLIST_KEYS: Final[frozenset[str]] = frozenset({"liked_songs", "favorite_tracks"})
 _PLAYLIST_REMOVE_TASK_DOMAIN: Final[str] = "playlist_remove_tracks"
 # on top of the fetch failures, a provider may offer no playlist details at all
 _PLAYLIST_DETAILS_ERRORS: Final[tuple[type[Exception], ...]] = (
@@ -650,6 +655,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
         """
         Copy saved playlists into the builtin provider before the source disconnects.
 
+        The playlist a service builds from the account's saved tracks is not copied: Keep
+        library keeps those tracks in the library.
+
         Progress is announced as a PROVIDER_EVENT for `<provider_instance>/keep_library`
         with `playlists_copied` and `playlists_total`, before each playlist is read and
         once all are read.
@@ -669,7 +677,10 @@ class PlaylistController(MediaControllerBase[Playlist]):
         to_copy: list[tuple[Playlist, str]] = []
         for row in rows:
             playlist = await self.get_library_item(row["item_id"])
-            if not self._is_builtin_playlist(playlist):
+            if (
+                not self._is_builtin_playlist(playlist)
+                and playlist.translation_key not in _SAVED_TRACKS_PLAYLIST_KEYS
+            ):
                 to_copy.append((playlist, row["provider_item_id"]))
         snapshots: list[tuple[Playlist, list[PlaylistItem]]] = []
         for copied, (playlist, provider_item_id) in enumerate(to_copy):
@@ -729,6 +740,29 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 if not self._is_builtin_playlist(current):
                     await builtin.library_remove(local.item_id, MediaType.PLAYLIST)
                 raise
+
+    async def has_kept_copy(self, playlist: Playlist) -> bool:
+        """
+        Return whether the library holds a local copy of a service playlist.
+
+        Keep library converts a saved playlist of a source being removed into a local copy,
+        which remembers the playlist's id on the service. That copy is the library's entry
+        for the playlist, so a returning account's sync does not import it a second time.
+        A service's playlist ids hold for every account. Once the copy is deleted, the
+        playlist is imported again.
+
+        :param playlist: The playlist as a music service lists it.
+        """
+        for mapping in playlist.provider_mappings:
+            if await self.mass.music.database.get_count_from_query(
+                f"SELECT 1 FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} l "
+                f"JOIN {DB_TABLE_PLAYLISTS} p ON p.item_id = l.item_id "
+                "WHERE l.media_type = 'playlist' AND l.provider_domain = :provider_domain "
+                "AND l.provider_item_id = :provider_item_id",
+                {"provider_domain": mapping.provider_domain, "provider_item_id": mapping.item_id},
+            ):
+                return True
+        return False
 
     async def export_playlist(self, db_playlist_id: str | int) -> str:
         """

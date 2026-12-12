@@ -2865,18 +2865,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 f"FROM {DB_TABLE_FAVORITES} "
                 "WHERE media_type = 'album' AND favorite = 1",
             )
-            # a service's album ids hold for every account, so a kept album can be found
-            # again by the id it had here when the service returns under another account
-            await self.database.execute(
-                f"INSERT OR IGNORE INTO {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
-                "(media_type, item_id, provider_domain, provider_item_id) "
-                "SELECT DISTINCT p.media_type, p.item_id, p.provider_domain, p.provider_item_id "
-                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
-                f"JOIN {DB_TABLE_LIBRARY_RETENTION} r "
-                "ON r.media_type = p.media_type AND r.item_id = p.item_id "
-                "WHERE p.media_type = 'album' AND p.provider_instance = :provider_instance",
-                {"provider_instance": provider_instance},
-            )
+            await self._remember_lost_links(provider_instance)
             await self.database.commit()
 
         # cleanup media items from db matched to deleted provider
@@ -4974,8 +4963,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         A background job that loaded an item before its source was removed could store the
         item's link to that source again after the removal. Such a link, of an account that
         has no settings anymore and is not waiting for its removal to finish, is removed as
-        the removal would have: a retained album keeps the album id as a lost link, so it is
-        linked again by the service's restore.
+        the removal would have: a kept album or track keeps its id on the service as a lost
+        link, so it is linked again by the service's restore.
 
         :param provider_domain: The domain of the music service that has just loaded.
         """
@@ -4993,16 +4982,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             if instance in pending or self.mass.config.get(f"{CONF_PROVIDERS}/{instance}"):
                 continue
             self.logger.info("Removing the links of deleted music source %s", instance)
-            await self.database.execute_write(
-                f"INSERT OR IGNORE INTO {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
-                "(media_type, item_id, provider_domain, provider_item_id) "
-                "SELECT DISTINCT p.media_type, p.item_id, p.provider_domain, p.provider_item_id "
-                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
-                f"JOIN {DB_TABLE_LIBRARY_RETENTION} r "
-                "ON r.media_type = p.media_type AND r.item_id = p.item_id "
-                "WHERE p.media_type = 'album' AND p.provider_instance = :provider_instance",
-                {"provider_instance": instance},
-            )
+            await self._remember_lost_links(instance)
+            await self.database.commit()
             self._removed_provider_instances.add(instance)
             await self._remove_provider_mappings_from_library(instance)
 
@@ -5012,3 +4993,32 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await self.albums.restore_lost_mappings(provider)
         if provider.domain == "tidal":
             await self.albums.restore_tidal_matches(provider)
+        await self.tracks.restore_lost_mappings(provider)
+
+    async def _remember_lost_links(self, provider_instance: str) -> None:
+        """
+        Store the service ids of what a source being removed leaves in the library.
+
+        A service's catalog ids hold for every account, so a kept album or track can be found
+        again by the id it had here when the service returns, under any account. A saved
+        playlist converted to a local copy remembers its service id too, so a returning
+        account's sync recognizes the copy and does not import the playlist a second time.
+        The caller commits.
+
+        :param provider_instance: The instance id of the source being removed.
+        """
+        await self.database.execute(
+            f"INSERT OR IGNORE INTO {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+            "(media_type, item_id, provider_domain, provider_item_id) "
+            "SELECT DISTINCT p.media_type, p.item_id, p.provider_domain, p.provider_item_id "
+            f"FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
+            "WHERE p.provider_instance = :provider_instance AND ("
+            "(p.media_type IN ('album', 'track') AND EXISTS "
+            f"(SELECT 1 FROM {DB_TABLE_LIBRARY_RETENTION} r "
+            "WHERE r.media_type = p.media_type AND r.item_id = p.item_id)) "
+            "OR (p.media_type = 'playlist' AND EXISTS "
+            f"(SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} b "
+            "WHERE b.media_type = 'playlist' AND b.item_id = p.item_id "
+            "AND b.provider_domain = 'builtin')))",
+            {"provider_instance": provider_instance},
+        )

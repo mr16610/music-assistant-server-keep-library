@@ -230,10 +230,20 @@ class MusicDatabaseSetupMixin:
             (DB_TABLE_AUDIOBOOK_ARTISTS, "audiobook_id", DB_TABLE_AUDIOBOOKS),
             (DB_TABLE_TRACK_ARTISTS, "artist_id", DB_TABLE_ARTISTS),
             (DB_TABLE_TRACK_ARTISTS, "track_id", DB_TABLE_TRACKS),
-            (DB_TABLE_LOST_PROVIDER_MAPPINGS, "item_id", DB_TABLE_ALBUMS),
         ):
             await self.database.delete_where_query(
                 table, f"{column} not in (SELECT item_id from {parent_table})"
+            )
+        # a stored service id belongs to an item of its own media type
+        for media_type, parent_table in (
+            ("album", DB_TABLE_ALBUMS),
+            ("track", DB_TABLE_TRACKS),
+            ("playlist", DB_TABLE_PLAYLISTS),
+        ):
+            await self.database.delete_where_query(
+                DB_TABLE_LOST_PROVIDER_MAPPINGS,
+                f"media_type = '{media_type}' "
+                f"AND item_id not in (SELECT item_id from {parent_table})",
             )
         update_current_task_progress_text("Database cleanup finished")
         self.logger.debug("Database cleanup done")

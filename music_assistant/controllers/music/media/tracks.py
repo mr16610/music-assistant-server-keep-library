@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections import Counter
 from collections.abc import Iterable
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Final, Never, cast
 from aiohttp import ClientError
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import (
+    EventType,
     ExternalID,
     ListingType,
     MediaType,
@@ -50,6 +52,7 @@ from music_assistant_models.media_items import (
 from music_assistant.constants import (
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
+    DB_TABLE_LOST_PROVIDER_MAPPINGS,
     DB_TABLE_TRACK_ARTISTS,
     DB_TABLE_TRACKS,
 )
@@ -74,12 +77,13 @@ from music_assistant.helpers.compare import (
     track_durations_agree,
 )
 from music_assistant.helpers.database import UNSET
+from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.external_ids import is_valid_isrc, normalize_external_id
 from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.lyrics import extract_lrc_lyrics, normalize_lrc_lyrics
 from music_assistant.helpers.provider_access import visible_items
 from music_assistant.helpers.throttle_retry import is_rate_limit_error
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.music_provider import PROVIDER_FETCH_ERRORS, MusicProvider
 from music_assistant.providers.musicbrainz.provider import recording_matches_track
 
 from .base import (
@@ -101,6 +105,12 @@ if TYPE_CHECKING:
 # a provider that fails this many items in a row is dropped from the rest of a matching
 # run, so the remaining items do not each pay the same timeout or retry cycle
 MAX_CONSECUTIVE_PROVIDER_FAILURES: Final[int] = 3
+# kept tracks looked up per database read when their music service returns
+_RESTORE_TRACK_BATCH_SIZE: Final[int] = 25
+# how long the restore of kept tracks waits for the returning account's first track sync,
+# and how often it checks whether that sync has finished
+_TRACK_SYNC_WAIT_LIMIT: Final[int] = 3600
+_TRACK_SYNC_POLL_INTERVAL: Final[int] = 10
 # how long a rate limited provider is left alone when it named no Retry-After
 DEFAULT_RATE_LIMIT_PAUSE: Final[int] = 60
 # the failures that say the provider itself can serve no item at all: it is unreachable
@@ -1322,6 +1332,50 @@ class TracksController(MediaControllerBase[Track]):
                 await self.add_provider_mappings(db_track.item_id, match)
                 cur_provider_domains.add(provider.domain)
 
+    async def restore_lost_mappings(self, provider: MusicProvider) -> None:
+        """
+        Link kept tracks again to the track they had on this provider's music service.
+
+        A track kept when its music source was removed remembers its id on that service.
+        When an account of the same service loads, the restore first waits for that account's
+        own track sync, which links the kept tracks the account still saves. Each remaining
+        track is then looked up by its id and, while the service can play it, linked again as
+        a playback source outside the account's library.
+
+        :param provider: The music provider that has just loaded.
+        """
+        if (
+            not provider.is_streaming_provider
+            or MediaType.TRACK not in provider.supported_media_types
+        ):
+            return
+        await provider.initialized.wait()
+        await self._wait_for_first_track_sync(provider)
+        last_row_id = 0
+        while True:
+            rows = await self.mass.music.database.get_rows_from_query(
+                "SELECT rowid AS row_id, item_id, provider_item_id "
+                f"FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+                "WHERE media_type = 'track' AND provider_domain = :provider_domain "
+                "AND rowid > :last_row_id ORDER BY rowid",
+                {"provider_domain": provider.domain, "last_row_id": last_row_id},
+                limit=_RESTORE_TRACK_BATCH_SIZE,
+            )
+            if not rows:
+                return
+            for row in rows:
+                if not provider.available or provider.unloading:
+                    return
+                last_row_id = row["row_id"]
+                try:
+                    await self._restore_lost_track(
+                        row["item_id"], row["provider_item_id"], provider
+                    )
+                except PROVIDER_FETCH_ERRORS as err:
+                    # A provider failure is not evidence that the track is gone.
+                    self.logger.debug("Restoring lost track links paused: %s", type(err).__name__)
+                    return
+
     async def _match_provider_by_isrc(
         self,
         base_track: Track,
@@ -2523,3 +2577,76 @@ class TracksController(MediaControllerBase[Track]):
         raise ProviderUnavailableError(
             f"Failed to fetch similar tracks for {ref_item.name}"
         ) from err
+
+    async def _wait_for_first_track_sync(self, provider: MusicProvider) -> None:
+        """
+        Wait, up to a limit, until the track sync of a provider that has just loaded has run.
+
+        Returns at once when the provider has no track sync.
+
+        :param provider: The music provider that has just loaded.
+        """
+        started = utc()
+        deadline = time.monotonic() + _TRACK_SYNC_WAIT_LIMIT
+        while time.monotonic() < deadline and provider.available and not provider.unloading:
+            syncs = self.mass.tasks.get_tasks_by_metadata(
+                task_domain="music_sync",
+                provider_instance=provider.instance_id,
+                media_type=MediaType.TRACK.value,
+            )
+            if all(sync.finished_at is not None and sync.finished_at >= started for sync in syncs):
+                return
+            await asyncio.sleep(_TRACK_SYNC_POLL_INTERVAL)
+
+    async def _restore_lost_track(
+        self, db_id: int, provider_item_id: str, provider: MusicProvider
+    ) -> None:
+        """Link a kept track to the track it lost on the provider's music service, if still there."""
+        try:
+            track = await self.get_library_item(db_id)
+        except MediaNotFoundError:
+            await self._forget_lost_track_ids(db_id, provider.domain)
+            return
+        if any(mapping.provider_domain == provider.domain for mapping in track.provider_mappings):
+            # the returning account's sync linked it already
+            await self._forget_lost_track_ids(db_id, provider.domain)
+            return
+        try:
+            prov_track = await provider.get_track(provider_item_id)
+        except MediaNotFoundError:
+            # only this account can not find it: another account of the service, with another
+            # subscription or region, may still have it, so the id is kept
+            self.logger.debug(
+                "Track %s is not found on %s, asking again at its next load",
+                provider_item_id,
+                provider.instance_id,
+            )
+            return
+        copies = [
+            replace(mapping, in_library=False)
+            for mapping in prov_track.provider_mappings
+            if mapping.available and mapping.provider_instance == provider.instance_id
+        ]
+        # a track the service can not play now is looked up again when it next loads
+        if not copies or provider.unloading or not provider.available:
+            return
+        track = await self.get_library_item(db_id)
+        if any(mapping.provider_domain == provider.domain for mapping in track.provider_mappings):
+            await self._forget_lost_track_ids(db_id, provider.domain)
+            return
+        # a copy another library track holds is left out: the two are never merged
+        added = await self.add_unclaimed_provider_mappings(db_id, copies, include_siblings=False)
+        await self._forget_lost_track_ids(db_id, provider.domain)
+        if not added:
+            return
+        updated = await self.get_library_item(db_id)
+        await invalidate_listings(self.mass, updated)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
+
+    async def _forget_lost_track_ids(self, db_id: int, provider_domain: str) -> None:
+        """Forget the ids a kept track had on a music service."""
+        await self.mass.music.database.execute_write(
+            f"DELETE FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} WHERE media_type = 'track' "
+            "AND item_id = :item_id AND provider_domain = :provider_domain",
+            {"item_id": db_id, "provider_domain": provider_domain},
+        )
