@@ -2,6 +2,8 @@
 
 > **An unofficial fork** of the [Music Assistant server](https://github.com/music-assistant/server), based on **2.11.0rc3**. It is not affiliated with or supported by the Music Assistant project, so please don't report problems with this fork in their issue tracker: use this repo's Issues instead. The fork's screens are in the companion repo [music-assistant-frontend-keep-library](https://github.com/mr16610/music-assistant-frontend-keep-library), based on web interface 2.17.392.
 
+> **No credit needed.** Anyone, including the Music Assistant project, is welcome to take any part of this fork (code, ideas, texts, screenshots) and use it however they like, without mentioning this fork or its author. The code stays under the Apache 2.0 licence, like Music Assistant itself.
+
 **Your music library belongs to you, not to your streaming subscription.**
 
 Music Assistant brings Spotify, Tidal, Apple Music and your own music files together in one library. That works well until something changes: a subscription ends, you switch from Spotify to Tidal, or you reconnect an account to fix a login problem. In stock Music Assistant the library then quietly shrinks, and saved albums, liked songs and playlists that only came from that service disappear.
