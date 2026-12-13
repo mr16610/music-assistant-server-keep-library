@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import random
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
@@ -39,13 +40,16 @@ from music_assistant_models.media_items import (
 
 from music_assistant.constants import (
     CONF_PROVIDERS,
+    DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_LIBRARY_RETENTION,
     DB_TABLE_LOST_PROVIDER_MAPPINGS,
+    DB_TABLE_PROVIDER_MAPPINGS,
 )
 from music_assistant.controllers.music.constants import (
     CONF_DELETED_PROVIDERS,
     LOST_LOOKUP_ATTEMPTS,
 )
+from music_assistant.controllers.music.media import tracks as tracks_module
 from music_assistant.controllers.music.migrations import _migrate_library_retention
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
@@ -3036,3 +3040,56 @@ async def test_the_album_and_artist_of_a_kept_track_are_linked_again(
         (NEW_TIDAL_INSTANCE, False)
     }
     assert not await mass.music.albums.is_retained(album_id)
+
+
+async def test_kept_track_parts_that_can_not_be_linked_do_not_hold_back_the_others(
+    mass: MusicAssistant,
+) -> None:
+    """The parts looked at per load are picked at random, so the rest are reached later."""
+    saved = await mass.music.tracks.add_item_to_library(_saved_track(TIDAL_INSTANCE, "tidal"))
+    track_id = int(saved.item_id)
+    await _remove_source(mass, TIDAL_INSTANCE, "tidal", keep=True)
+    kept = await mass.music.tracks.get_library_item(track_id)
+    assert kept.album is not None
+    album_id = int(kept.album.item_id)
+    # a second album credited on the kept track whose name the service does not know
+    other = await mass.music.albums.add_item_to_library(
+        _make_album("greatest-hits", "builtin", "builtin", "Greatest Hits", "Someone Else")
+    )
+    other_id = int(other.item_id)
+    assert other_id > album_id
+    for table in (DB_TABLE_PROVIDER_MAPPINGS, DB_TABLE_LIBRARY_RETENTION):
+        await mass.music.database.execute(
+            f"DELETE FROM {table} WHERE media_type = 'album' AND item_id = :item_id",
+            {"item_id": other_id},
+        )
+    await mass.music.database.insert(
+        DB_TABLE_ALBUM_TRACKS,
+        {"track_id": track_id, "album_id": other_id, "disc_number": 1, "track_number": 1},
+    )
+
+    found = _saved_track(NEW_TIDAL_INSTANCE, "tidal")
+    found.provider_mappings = {
+        replace(mapping, in_library=False) for mapping in found.provider_mappings
+    }
+    tidal = _track_service(NEW_TIDAL_INSTANCE, "tidal", [found])
+    await mass.music.tracks.restore_lost_mappings(tidal)
+
+    def newest_first(rows: list[Any]) -> None:
+        rows.sort(key=lambda row: -int(row["item_id"]))
+
+    def oldest_first(rows: list[Any]) -> None:
+        rows.sort(key=lambda row: int(row["item_id"]))
+
+    with patch(f"{tracks_module.__name__}._KEPT_TRACK_PARTS_PER_LOAD", 1):
+        with patch.object(random, "shuffle", side_effect=newest_first):
+            await mass.music.tracks.link_parts_of_kept_tracks(tidal)
+        assert not (await mass.music.albums.get_library_item(album_id)).provider_mappings
+        with patch.object(random, "shuffle", side_effect=oldest_first):
+            await mass.music.tracks.link_parts_of_kept_tracks(tidal)
+
+    album = await mass.music.albums.get_library_item(album_id)
+    assert {(pm.provider_instance, pm.item_id) for pm in album.provider_mappings} == {
+        (NEW_TIDAL_INSTANCE, "album-of-baker-street")
+    }
+    assert not (await mass.music.albums.get_library_item(other_id)).provider_mappings

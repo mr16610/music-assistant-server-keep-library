@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.background_task import TaskSchedule
 from music_assistant_models.enums import MediaType, ProviderFeature, ProviderType
 from music_assistant_models.errors import (
     InsufficientPermissions,
@@ -245,7 +246,31 @@ async def test_command_removes_per_media_type_and_stops_a_running_sync(
 
     # podcasts are not a library type of this source, so they are skipped
     assert result == {"artist": {"removed": 1, "kept": 0}}
-    stop_sync.assert_awaited_once_with(f"music_sync_{APPLE_INSTANCE}_artist")
+    stop_sync.assert_awaited_once_with(
+        f"music_sync_{APPLE_INSTANCE}_artist", clear_persisted_state=False
+    )
+
+
+async def test_command_keeps_the_saved_schedule_of_a_sync_still_registered(
+    music_mass: MusicAssistant,
+) -> None:
+    """Removing what a turned-off sync added keeps that sync's saved schedule."""
+    mass = music_mass
+    apple = _source(mass, APPLE_INSTANCE)
+    await _add_artist(mass, "Only Apple", _mapping(APPLE_INSTANCE, "a1"))
+    task_id = f"music_sync_{APPLE_INSTANCE}_artist"
+    mass.tasks.register_scheduled_task(
+        task_id=task_id,
+        name="Apple Music artist sync",
+        handler=AsyncMock(),
+        schedule=TaskSchedule.hourly(every=12),
+    )
+    mass.tasks._set_persisted_task_states({task_id: {"paused": True}})
+    config_patch, provider_patch = _patch_controller_env(mass, apple)
+    with config_patch, provider_patch:
+        await mass.music.remove_provider_library_items(APPLE_INSTANCE, [MediaType.ARTIST])
+
+    assert task_id in mass.tasks._get_persisted_task_states()
 
 
 async def test_command_refuses_while_the_sync_is_still_on(music_mass: MusicAssistant) -> None:

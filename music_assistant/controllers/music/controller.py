@@ -262,7 +262,6 @@ def _album_title_match(base: str, other: str) -> str:
 # seconds to wait for a music provider that reloads after its config was saved
 PROVIDER_RELOAD_WAIT: Final[float] = 30
 
-# the library folders the default MusicProvider.browse lists, by their path
 # the nightly copy of the library database: where it goes, how many are kept, and when it runs
 # (local time, before the database cleanup at 05:00)
 LIBRARY_BACKUP_TASK_ID: Final[str] = "music_library_backup"
@@ -272,6 +271,7 @@ LIBRARY_BACKUPS_KEPT: Final[int] = 14
 _BACKUP_ATTEMPTS: Final[int] = 5
 _LIBRARY_BACKUP_TIME: Final[tuple[int, int]] = (4, 30)
 
+# the library folders the default MusicProvider.browse lists, by their path
 _LIBRARY_FOLDERS: Final[dict[str, MediaType]] = {
     "artists": MediaType.ARTIST,
     "albums": MediaType.ALBUM,
@@ -723,9 +723,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         for media_type in media_types:
             if not self.library_supported(provider, media_type):
                 continue
-            # a sync that was running when the option was turned off could add items back
+            # a sync that was running when the option was turned off could add items back;
+            # its saved schedule stays, as for any sync option that is turned off
             await self.mass.tasks.unregister_scheduled_task_and_wait(
-                self._get_sync_task_id(provider, media_type)
+                self._get_sync_task_id(provider, media_type), clear_persisted_state=False
             )
             removed, kept = await provider.remove_library_items(media_type)
             self.logger.info(

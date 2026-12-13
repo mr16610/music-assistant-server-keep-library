@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import time
 from collections import Counter
 from collections.abc import Iterable
@@ -114,7 +115,8 @@ if TYPE_CHECKING:
 MAX_CONSECUTIVE_PROVIDER_FAILURES: Final[int] = 3
 # kept tracks looked up per database read when their music service returns
 _RESTORE_TRACK_BATCH_SIZE: Final[int] = 25
-# the albums and artists of kept tracks linked again at one load of a music service, at most
+# the albums and artists of kept tracks looked at in one load of a music service, at most;
+# picked at random, so ones that can never be linked do not hold back the others
 _KEPT_TRACK_PARTS_PER_LOAD: Final[int] = 200
 # how long a rate limited provider is left alone when it named no Retry-After
 DEFAULT_RATE_LIMIT_PAUSE: Final[int] = 60
@@ -1346,7 +1348,9 @@ class TracksController(MediaControllerBase[Track]):
         again, an album or artist of it that has no link left and is not kept on its own gets
         the service's album or artist named on the track, as a playback link outside the
         account's library, so it shows the service's artwork and opens there again. Only a
-        name that matches is linked, and a copy another library item holds is left out.
+        name that matches is linked, and a copy another library item holds is left out. At
+        most a set number of them is looked at per load, picked at random, so the ones that
+        can never be linked do not hold back the others at later loads.
 
         :param provider: The music provider that has just loaded.
         """
@@ -1371,11 +1375,13 @@ class TracksController(MediaControllerBase[Track]):
                 "WHERE x.media_type = :media_type AND x.item_id = i.item_id) "
                 f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_LIBRARY_RETENTION} r "
                 "WHERE r.media_type = :media_type AND r.item_id = i.item_id) "
-                "GROUP BY i.item_id ORDER BY i.item_id",
+                "GROUP BY i.item_id",
                 {"provider_domain": provider.domain, "media_type": media_type.value},
-                limit=_KEPT_TRACK_PARTS_PER_LOAD,
+                limit=0,
             )
-            for row in rows:
+            rows = list(rows)
+            random.shuffle(rows)
+            for row in rows[:_KEPT_TRACK_PARTS_PER_LOAD]:
                 if not provider.available or provider.unloading:
                     return
                 track_id = row["track_item_id"]
