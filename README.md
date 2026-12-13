@@ -65,7 +65,7 @@ When it's done, a summary appears in *Settings → System → Background tasks*.
 - **Reject** remembers that the suggestion is wrong, so it's never offered again.
 - **Undo match** takes back exactly what a match added, nothing more.
 
-Two albums are never merged behind your back.
+Confirming a match never merges two albums.
 
 ![The album menu with Find on your music services and Undo match, next to the greyed-out Laughing Stock](docs/keep-library/find-on-music-services.png)
 
