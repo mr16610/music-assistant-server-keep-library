@@ -6,7 +6,7 @@
 
 Music Assistant brings Spotify, Tidal, Apple Music and your own music files together in one library. That works well until something changes: a subscription ends, you switch from Spotify to Tidal, or you reconnect an account to fix a login problem. In stock Music Assistant the library then quietly shrinks, and saved albums, liked songs and playlists that only came from that service disappear.
 
-This fork makes sure your library no longer depends on any single service. While a service is connected, nothing changes: your saved music and playlists keep syncing as they do now, both ways where Music Assistant supports it. The fork only changes what happens when a service goes away: you decide what stays, and when the service comes back, your music links up with it again by itself. The fork never downloads audio, and it never changes anything in your streaming accounts unless you ask it to.
+The goal of this fork is a source-agnostic library: one without hard dependencies on music sources such as streaming services. While a source is connected, nothing changes: your saved music and playlists keep syncing as they do now, both ways where Music Assistant supports it. What the fork changes is what happens when a source goes away: you decide what stays, a kept album can be linked to any other service that has it, and when the source comes back, your music links up with it again by itself. The fork never downloads audio, and it never changes anything in your streaming accounts unless you ask it to.
 
 ## At a glance
 
