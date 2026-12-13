@@ -127,6 +127,11 @@ if TYPE_CHECKING:
     )
 
 
+# the tracks of a withdrawn release that can not be listed now are left linked
+_RELEASE_TRACKS_ERRORS: Final[tuple[type[Exception], ...]] = (
+    MediaNotFoundError,
+    *PROVIDER_FETCH_ERRORS,
+)
 # on top of the fetch failures, a MusicBrainz lookup tolerates an HTTP status error: unlike
 # a music provider, MusicBrainz has no account whose failure must surface, and the evidence
 # it supplies is optional
@@ -917,9 +922,14 @@ class AlbumsController(MediaControllerBase[Album]):
             cur_provider_domains |= await self._link_musicbrainz_entity(
                 db_album, lambda: musicbrainz.resolve_release(db_album)
             )
-        # only an album in the library gets a relink record, which also retains it; an album
-        # known only as the album of a track keeps out of the library and is just linked
-        in_library = await self._is_library_album(db_album)
+        # only a kept album, in the library without being saved on any source, gets a relink
+        # record, which also retains it. A saved album is just linked, as in stock: a record
+        # would count as kept from another service and keep it in the library after the user
+        # unsaves it on its source. An album known only as the album of a track keeps out of
+        # the library and is just linked too.
+        kept = not any(
+            mapping.in_library for mapping in db_album.provider_mappings
+        ) and await self._is_library_album(db_album)
         for provider in self.mass.music.providers:
             if provider.domain in cur_provider_domains:
                 continue
@@ -934,7 +944,7 @@ class AlbumsController(MediaControllerBase[Album]):
                 db_album, provider, True, base_tracks_memo, rejected=rejected
             ):
                 # 100% match, record relink operation and add mappings without overwriting identity
-                if in_library:
+                if kept:
                     await self._record_relink_mappings(
                         int(db_album.item_id),
                         provider.domain,
@@ -942,6 +952,7 @@ class AlbumsController(MediaControllerBase[Album]):
                         match[0].item_id,
                         match,
                         evidence="match",
+                        merge_conflicts=True,
                     )
                 else:
                     await self.add_provider_mappings(db_album.item_id, match)
@@ -1059,6 +1070,18 @@ class AlbumsController(MediaControllerBase[Album]):
                     # A provider failure is not evidence that the album is gone.
                     self.logger.debug("Restoring lost album links paused: %s", type(err).__name__)
                     return
+                except Exception as err:
+                    # an answer this code can not handle is logged and counted as a miss, so
+                    # this album does not stop the others at every load of the service
+                    self.logger.warning(
+                        "Could not link kept album %s again: %s",
+                        row["item_id"],
+                        err,
+                        exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
+                    )
+                    await self._count_lost_lookup_miss(
+                        row["item_id"], provider.domain, row["provider_item_id"]
+                    )
 
     async def match_candidate_providers(self, db_id: str | int) -> list[dict[str, str]]:
         """
@@ -1162,17 +1185,6 @@ class AlbumsController(MediaControllerBase[Album]):
         candidates.sort(key=lambda c: 0 if c["evidence"] == "match" else 1)
         return candidates
 
-    def _match_candidate_providers(self) -> list[MusicProvider]:
-        """Return the available streaming providers that can search albums."""
-        return [
-            provider
-            for provider in self.mass.music.providers
-            if provider.available
-            and ProviderFeature.SEARCH in provider.supported_features
-            and MediaType.ALBUM in provider.supported_media_types
-            and provider.is_streaming_provider
-        ]
-
     async def confirm_match(
         self, db_id: str | int, provider_instance: str, provider_item_id: str
     ) -> Album:
@@ -1191,14 +1203,19 @@ class AlbumsController(MediaControllerBase[Album]):
             allow_fallback=False,
             strict_provider_instance=True,
         )
-        # explicit confirmation clears any previous rejection of this candidate
-        await self.mass.music.database.delete(
-            DB_TABLE_RELINK_REJECTIONS,
+        # explicit confirmation clears any previous rejection of this candidate; a rejection
+        # holds for every account of the service, so one made on another account goes too
+        domain = provider_instance.split("--", 1)[0]
+        await self.mass.music.database.execute_write(
+            f"DELETE FROM {DB_TABLE_RELINK_REJECTIONS} WHERE media_type = :media_type "
+            "AND item_id = :item_id AND provider_item_id = :provider_item_id "
+            "AND (provider_instance = :domain OR provider_instance LIKE :instances)",
             {
                 "media_type": MediaType.ALBUM.value,
                 "item_id": album_id,
-                "provider_instance": provider_instance,
                 "provider_item_id": provider_item_id,
+                "domain": domain,
+                "instances": f"{domain}--%",
             },
         )
         updated = await self._commit_relink_match(album_id, prov_album, evidence="user_confirmed")
@@ -1266,6 +1283,9 @@ class AlbumsController(MediaControllerBase[Album]):
         # ensure the album stays retained even if undoing removes its last mapping
         await self.retain_item(album_id, source="undo_match")
         added_mappings = json_loads(op_row["added_mappings"])
+        # opening the album linked its tracks to the matched release's tracks: those links go
+        # too, or the tracks would go on playing the release the user withdrew
+        await self._unlink_release_tracks(album_id, added_mappings)
         for mapping in added_mappings:
             # a match never changed the album itself, so what is left is not rebuilt from the
             # other mapping, which may be another edition
@@ -2388,7 +2408,18 @@ class AlbumsController(MediaControllerBase[Album]):
         )
 
     async def _commit_relink_match(self, db_id: int, prov_album: Album, evidence: str) -> Album:
-        """Record a relink operation and attach the provider album's mappings without overwrite."""
+        """
+        Attach a provider album's mappings to a library album without overwriting it.
+
+        For an album in the library the match is recorded, so it can be undone, and keeps the
+        album in the library. The album of a track that is not in the library itself only gets
+        the mappings: recording the match would add it to the library.
+
+        :param db_id: The library album id.
+        :param prov_album: The provider album that was matched.
+        :param evidence: Why the match was made, stored with the relink operation.
+        :raises InvalidDataError: When another library album holds the provider album.
+        """
         # a playback link, not an album saved in that account: the relink keeps it in the library
         mappings = [
             replace(pm, in_library=False) for pm in prov_album.provider_mappings if pm.available
@@ -2396,14 +2427,24 @@ class AlbumsController(MediaControllerBase[Album]):
         if not mappings:
             raise MediaNotFoundError(f"Provider album {prov_album.name} has no available mappings")
         primary = mappings[0]
-        await self._record_relink_mappings(
-            db_id,
-            primary.provider_domain,
-            primary.provider_instance,
-            prov_album.item_id,
-            mappings,
-            evidence=evidence,
-        )
+        db_album = await self.get_library_item(db_id)
+        held = {(pm.provider_instance, pm.item_id) for pm in db_album.provider_mappings}
+        if await self._is_library_album(db_album):
+            added = await self._record_relink_mappings(
+                db_id,
+                primary.provider_domain,
+                primary.provider_instance,
+                prov_album.item_id,
+                mappings,
+                evidence=evidence,
+            )
+        else:
+            added = await self.add_unclaimed_provider_mappings(db_id, mappings)
+        if not added and not any((pm.provider_instance, pm.item_id) in held for pm in mappings):
+            # a match never merges two library albums: that would delete the other one, and
+            # Undo could not bring it back
+            msg = f"{prov_album.name} already belongs to another album in the library"
+            raise InvalidDataError(msg)
         updated = await self.get_library_item(db_id)
         self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
         return updated
@@ -2417,13 +2458,27 @@ class AlbumsController(MediaControllerBase[Album]):
         mappings: list[ProviderMapping],
         *,
         evidence: str,
-    ) -> None:
-        """Add the mappings to the library album and record the ones added, so they can be undone."""
+        merge_conflicts: bool = False,
+    ) -> list[ProviderMapping]:
+        """
+        Add the mappings to the library album and record the ones added, so they can be undone.
+
+        :param db_id: The library album id.
+        :param provider_domain: The domain of the matched provider album.
+        :param provider_instance: The instance of the matched provider album.
+        :param provider_item_id: The id of the matched provider album.
+        :param mappings: The mappings to add.
+        :param evidence: Why the match was made.
+        :param merge_conflicts: Merge another library album that holds one of the mappings into
+            this one, as an automatic match does in stock. Off for a match the user confirms or a
+            relink: those leave out what another library album holds.
+        :return: The mappings that were added.
+        """
         await self.retain_item(db_id, source="relinked")
         # only what this match added is undone: not a mapping that was there already (if
         # unavailable), nor one a merged library album brought along, but the copies for the
         # other accounts of the same service are
-        added = await self._add_provider_mappings(db_id, mappings, merge_conflicts=True)
+        added = await self._add_provider_mappings(db_id, mappings, merge_conflicts=merge_conflicts)
         if added:
             await self._save_relink_operation(
                 db_id,
@@ -2433,6 +2488,7 @@ class AlbumsController(MediaControllerBase[Album]):
                 added,
                 evidence=evidence,
             )
+        return added
 
     async def _save_relink_operation(
         self,
@@ -2830,6 +2886,55 @@ class AlbumsController(MediaControllerBase[Album]):
         item.artists = self._parse_summary_artist_mappings(db_row)
         return item
 
+    async def _unlink_release_tracks(
+        self, album_id: int, release_mappings: list[dict[str, Any]]
+    ) -> None:
+        """
+        Remove the links of a library album's tracks to the tracks of withdrawn releases.
+
+        A track saved in that account (an ``in_library`` mapping) keeps its link. A release
+        whose service cannot list its tracks now is left as it is.
+
+        :param album_id: The library album id.
+        :param release_mappings: The withdrawn album mappings, as stored with the relink
+            operation (``provider_domain``, ``provider_instance``, ``item_id``).
+        """
+        release_tracks: dict[str, set[str]] = {}
+        for mapping in release_mappings:
+            try:
+                tracks = await self._get_provider_album_tracks(
+                    mapping["item_id"], mapping["provider_instance"]
+                )
+            except _RELEASE_TRACKS_ERRORS as err:
+                self.logger.debug(
+                    "Could not list the tracks of %s on %s to unlink them: %s",
+                    mapping["item_id"],
+                    mapping["provider_instance"],
+                    type(err).__name__,
+                )
+                continue
+            # the accounts of a service share its ids, and a track was linked on each of them
+            release_tracks.setdefault(mapping["provider_domain"], set()).update(
+                track_mapping.item_id
+                for track in tracks
+                for track_mapping in track.provider_mappings
+                if track_mapping.provider_domain == mapping["provider_domain"]
+            )
+        if not release_tracks:
+            return
+        for db_track in await self.get_library_album_tracks(album_id):
+            for track_mapping in list(db_track.provider_mappings):
+                if not track_mapping.in_library and track_mapping.item_id in release_tracks.get(
+                    track_mapping.provider_domain, set()
+                ):
+                    # the album is retained, so a track left without links stays with it
+                    await self.mass.music.tracks.remove_provider_mapping(
+                        db_track.item_id,
+                        track_mapping.provider_instance,
+                        track_mapping.item_id,
+                        rebuild_from_remaining=False,
+                    )
+
     async def _is_library_album(self, db_album: Album) -> bool:
         """
         Return whether a database album is in the library, not only the album of a track.
@@ -2848,6 +2953,17 @@ class AlbumsController(MediaControllerBase[Album]):
             {"media_type": MediaType.ALBUM.value, "item_id": int(db_album.item_id)},
         )
         return liked > 0
+
+    def _match_candidate_providers(self) -> list[MusicProvider]:
+        """Return the available streaming providers that can search albums."""
+        return [
+            provider
+            for provider in self.mass.music.providers
+            if provider.available
+            and ProviderFeature.SEARCH in provider.supported_features
+            and MediaType.ALBUM in provider.supported_media_types
+            and provider.is_streaming_provider
+        ]
 
 
 def _canonical_album_barcodes(album: Album) -> set[str]:

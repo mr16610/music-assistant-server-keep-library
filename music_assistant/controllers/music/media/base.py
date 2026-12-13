@@ -202,10 +202,12 @@ RELATION_TABLE_COLUMNS = {
     DB_TABLE_TRACK_ARTISTS: ("track_id", "artist_id"),
 }
 
+# When set (task-local), a music source is being removed: deleting an album or artist then
+# does not cascade into its tracks and albums, which may be kept or have another source.
+REMOVING_PROVIDER: ContextVar[bool] = ContextVar("REMOVING_PROVIDER", default=False)
 # When set (task-local), per-item MEDIA_ITEM_ADDED/UPDATED events and the on_item_updated
 # provider write-back are suppressed, so bulk operations (provider sync, provider cleanup)
 # don't flood subscribers with one event per touched item.
-REMOVING_PROVIDER: ContextVar[bool] = ContextVar("REMOVING_PROVIDER", default=False)
 SUPPRESS_MEDIA_ITEM_UPDATES: ContextVar[bool] = ContextVar(
     "SUPPRESS_MEDIA_ITEM_UPDATES", default=False
 )
@@ -2599,6 +2601,64 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             sql_query += f" WHERE {' AND '.join(self._clean_query_parts(query_parts))}"
         return await self.mass.music.database.get_count_from_query(sql_query, query_params)
 
+    @final
+    async def retain_item(self, db_id: int, source: str = "library") -> None:
+        """
+        Mark a library item as explicitly retained so provider removal will not delete it.
+
+        :param db_id: The library (database) id of the item.
+        :param source: Reason or provenance for retention.
+        """
+        await self.mass.music.database.execute_write(
+            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
+            "VALUES (:media_type, :item_id, :source)",
+            {"media_type": self.media_type.value, "item_id": db_id, "source": source},
+        )
+
+    @final
+    async def clear_library_retention(self, db_id: int) -> None:
+        """Clear local retention after the item is explicitly unsaved at its last source."""
+        await self.mass.music.database.delete(
+            DB_TABLE_LIBRARY_RETENTION,
+            {"media_type": self.media_type.value, "item_id": db_id},
+        )
+
+    @final
+    async def is_retained(self, db_id: int) -> bool:
+        """
+        Return whether a library item must survive losing its last provider mapping.
+
+        Albums in `library_retention` are retained directly; artists and tracks linked to
+        a retained album are also preserved so the album keeps its artist names and tracks.
+
+        :param db_id: The library (database) id of the item.
+        """
+        row = await self.mass.music.database.get_row(
+            DB_TABLE_LIBRARY_RETENTION,
+            {"media_type": self.media_type.value, "item_id": db_id},
+        )
+        if row is not None:
+            return True
+        if self.media_type == MediaType.ARTIST:
+            count = await self.mass.music.database.get_count_from_query(
+                f"SELECT 1 FROM {DB_TABLE_ALBUM_ARTISTS} aa "
+                f"JOIN {DB_TABLE_LIBRARY_RETENTION} lr "
+                "ON lr.media_type = 'album' AND lr.item_id = aa.album_id "
+                "WHERE aa.artist_id = :item_id",
+                {"item_id": db_id},
+            )
+            return count > 0
+        if self.media_type == MediaType.TRACK:
+            count = await self.mass.music.database.get_count_from_query(
+                f"SELECT 1 FROM {DB_TABLE_ALBUM_TRACKS} at "
+                f"JOIN {DB_TABLE_LIBRARY_RETENTION} lr "
+                "ON lr.media_type = 'album' AND lr.item_id = at.album_id "
+                "WHERE at.track_id = :item_id",
+                {"item_id": db_id},
+            )
+            return count > 0
+        return False
+
     def _register_update_command(self) -> None:
         """
         Register the API command that updates a library item.
@@ -4047,64 +4107,6 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         if not db_row or not (raw_metadata := db_row["metadata"]):
             return MediaItemMetadata()
         return MediaItemMetadata.from_dict(json_loads(raw_metadata))
-
-    @final
-    async def retain_item(self, db_id: int, source: str = "library") -> None:
-        """
-        Mark a library item as explicitly retained so provider removal will not delete it.
-
-        :param db_id: The library (database) id of the item.
-        :param source: Reason or provenance for retention.
-        """
-        await self.mass.music.database.execute(
-            f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
-            "VALUES (:media_type, :item_id, :source)",
-            {"media_type": self.media_type.value, "item_id": db_id, "source": source},
-        )
-
-    @final
-    async def clear_library_retention(self, db_id: int) -> None:
-        """Clear local retention after the item is explicitly unsaved at its last source."""
-        await self.mass.music.database.delete(
-            DB_TABLE_LIBRARY_RETENTION,
-            {"media_type": self.media_type.value, "item_id": db_id},
-        )
-
-    @final
-    async def is_retained(self, db_id: int) -> bool:
-        """
-        Return whether a library item must survive losing its last provider mapping.
-
-        Albums in `library_retention` are retained directly; artists and tracks linked to
-        a retained album are also preserved so the album keeps its artist names and tracks.
-
-        :param db_id: The library (database) id of the item.
-        """
-        row = await self.mass.music.database.get_row(
-            DB_TABLE_LIBRARY_RETENTION,
-            {"media_type": self.media_type.value, "item_id": db_id},
-        )
-        if row is not None:
-            return True
-        if self.media_type == MediaType.ARTIST:
-            count = await self.mass.music.database.get_count_from_query(
-                f"SELECT 1 FROM {DB_TABLE_ALBUM_ARTISTS} aa "
-                f"JOIN {DB_TABLE_LIBRARY_RETENTION} lr "
-                "ON lr.media_type = 'album' AND lr.item_id = aa.album_id "
-                "WHERE aa.artist_id = :item_id",
-                {"item_id": db_id},
-            )
-            return count > 0
-        if self.media_type == MediaType.TRACK:
-            count = await self.mass.music.database.get_count_from_query(
-                f"SELECT 1 FROM {DB_TABLE_ALBUM_TRACKS} at "
-                f"JOIN {DB_TABLE_LIBRARY_RETENTION} lr "
-                "ON lr.media_type = 'album' AND lr.item_id = at.album_id "
-                "WHERE at.track_id = :item_id",
-                {"item_id": db_id},
-            )
-            return count > 0
-        return False
 
     async def _remove_provider_images(
         self,

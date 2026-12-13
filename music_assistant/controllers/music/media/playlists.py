@@ -46,6 +46,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import (
+    CONF_PROVIDERS,
     DB_TABLE_FAVORITES,
     DB_TABLE_LOST_PROVIDER_MAPPINGS,
     DB_TABLE_PLAYLISTS,
@@ -92,6 +93,7 @@ from music_assistant.helpers.playlists import (
 from music_assistant.helpers.provider_access import (
     access_allows,
     source_access,
+    source_owner,
     visible_music_sources,
 )
 from music_assistant.helpers.throttle_retry import is_rate_limit_error
@@ -657,7 +659,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         Copy saved playlists into the builtin provider before the source disconnects.
 
         The playlist a service builds from the account's saved tracks is not copied: Keep
-        library keeps those tracks in the library.
+        library keeps those tracks in the library. Nor is a playlist another account still
+        saves: it stays a live playlist of that account.
 
         Progress is announced as a PROVIDER_EVENT for `<provider_instance>/keep_library`
         with `playlists_copied` and `playlists_total`, before each playlist is read and
@@ -671,6 +674,10 @@ class PlaylistController(MediaControllerBase[Playlist]):
             "WHERE p.media_type = 'playlist' AND p.provider_instance = :provider "
             f"AND (p.in_library = 1 OR EXISTS (SELECT 1 FROM {DB_TABLE_FAVORITES} f "
             "WHERE f.media_type = p.media_type AND f.item_id = p.item_id AND f.favorite = 1)) "
+            f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} o "
+            "WHERE o.media_type = 'playlist' AND o.item_id = p.item_id "
+            "AND o.provider_instance != :provider AND o.provider_domain != 'builtin' "
+            "AND o.in_library = 1) "
             "GROUP BY p.item_id ORDER BY p.item_id",
             {"provider": provider_instance},
             limit=0,
@@ -683,6 +690,19 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 and playlist.translation_key not in _SAVED_TRACKS_PLAYLIST_KEYS
             ):
                 to_copy.append((playlist, row["provider_item_id"]))
+        if to_copy:
+            with system_auth_context():
+                readable = self._playlist_provider(provider_instance, strict_provider_instance=True)
+            if readable is None:
+                # checked before anything is copied, so a refusal changes nothing
+                name = (
+                    self.mass.config.get(f"{CONF_PROVIDERS}/{provider_instance}", {}) or {}
+                ).get("name") or provider_instance
+                raise ProviderUnavailableError(
+                    f"Keep library can not copy the {len(to_copy)} saved playlists of {name}: "
+                    "the source is not connected. Connect it again (enable it, or log in again), "
+                    "or remove it without keeping its library."
+                )
         snapshots: list[tuple[Playlist, list[PlaylistItem]]] = []
         for copied, (playlist, provider_item_id) in enumerate(to_copy):
             self._signal_keep_library_progress(provider_instance, copied, len(to_copy))
@@ -759,27 +779,35 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     await builtin.library_remove(local.item_id, MediaType.PLAYLIST)
                 raise
 
-    async def has_kept_copy(self, playlist: Playlist) -> bool:
+    async def has_kept_copy(self, playlist: Playlist, provider_instance: str) -> bool:
         """
-        Return whether the library holds a local copy of a service playlist.
+        Return whether the library holds a local copy of a service playlist for an account.
 
         Keep library converts a saved playlist of a source being removed into a local copy,
         which remembers the playlist's id on the service. That copy is the library's entry
         for the playlist, so a returning account's sync does not import it a second time.
-        A service's playlist ids hold for every account. Once the copy is deleted, the
-        playlist is imported again.
+        A service's playlist ids hold for every account, but a copy only stands in for the
+        playlist of an account of the same owner: another user's account imports its own
+        live playlist. Once the copy is deleted, the playlist is imported again.
 
         :param playlist: The playlist as a music service lists it.
+        :param provider_instance: The account whose sync lists the playlist.
         """
+        owner = source_owner(self.mass, provider_instance)
         for mapping in playlist.provider_mappings:
-            if await self.mass.music.database.get_count_from_query(
-                f"SELECT 1 FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} l "
+            rows = await self.mass.music.database.get_rows_from_query(
+                f"SELECT p.access FROM {DB_TABLE_LOST_PROVIDER_MAPPINGS} l "
                 f"JOIN {DB_TABLE_PLAYLISTS} p ON p.item_id = l.item_id "
                 "WHERE l.media_type = 'playlist' AND l.provider_domain = :provider_domain "
                 "AND l.provider_item_id = :provider_item_id",
                 {"provider_domain": mapping.provider_domain, "provider_item_id": mapping.item_id},
-            ):
-                return True
+                limit=0,
+            )
+            for row in rows:
+                access = json_loads(row["access"]) if row["access"] else None
+                copy_owner = access.get("owner") if isinstance(access, dict) else None
+                if copy_owner == owner:
+                    return True
         return False
 
     async def export_playlist(self, db_playlist_id: str | int) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import Counter
 from collections.abc import Iterable
@@ -51,7 +52,10 @@ from music_assistant_models.media_items import (
 from music_assistant.constants import (
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
+    DB_TABLE_ARTISTS,
+    DB_TABLE_LIBRARY_RETENTION,
     DB_TABLE_LOST_PROVIDER_MAPPINGS,
+    DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_TRACK_ARTISTS,
     DB_TABLE_TRACKS,
 )
@@ -72,6 +76,7 @@ from music_assistant.helpers.compare import (
     TrackMatchConfidence,
     compare_artists,
     compare_media_item,
+    compare_strings,
     compare_track,
     compare_track_evidence,
     compare_track_title,
@@ -109,6 +114,8 @@ if TYPE_CHECKING:
 MAX_CONSECUTIVE_PROVIDER_FAILURES: Final[int] = 3
 # kept tracks looked up per database read when their music service returns
 _RESTORE_TRACK_BATCH_SIZE: Final[int] = 25
+# the albums and artists of kept tracks linked again at one load of a music service, at most
+_KEPT_TRACK_PARTS_PER_LOAD: Final[int] = 200
 # how long a rate limited provider is left alone when it named no Retry-After
 DEFAULT_RATE_LIMIT_PAUSE: Final[int] = 60
 # the failures that say the provider itself can serve no item at all: it is unreachable
@@ -1331,6 +1338,89 @@ class TracksController(MediaControllerBase[Track]):
                 await self.add_provider_mappings(db_track.item_id, match)
                 cur_provider_domains.add(provider.domain)
 
+    async def link_parts_of_kept_tracks(self, provider: MusicProvider) -> None:
+        """
+        Link the albums and artists of kept tracks to a returning music service.
+
+        A kept track keeps its album and artists in the database. When the track is linked
+        again, an album or artist of it that has no link left and is not kept on its own gets
+        the service's album or artist named on the track, as a playback link outside the
+        account's library, so it shows the service's artwork and opens there again. Only a
+        name that matches is linked, and a copy another library item holds is left out.
+
+        :param provider: The music provider that has just loaded.
+        """
+        if (
+            not provider.is_streaming_provider
+            or MediaType.TRACK not in provider.supported_media_types
+        ):
+            return
+        tracks_memo: dict[str, Track | None] = {}
+        for media_type, table, join_table, join_column in (
+            (MediaType.ALBUM, DB_TABLE_ALBUMS, DB_TABLE_ALBUM_TRACKS, "album_id"),
+            (MediaType.ARTIST, DB_TABLE_ARTISTS, DB_TABLE_TRACK_ARTISTS, "artist_id"),
+        ):
+            rows = await self.mass.music.database.get_rows_from_query(
+                f"SELECT i.item_id AS item_id, i.name AS name, "
+                "MIN(pm.provider_item_id) AS track_item_id "
+                f"FROM {table} i JOIN {join_table} j ON j.{join_column} = i.item_id "
+                f"JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm ON pm.media_type = 'track' "
+                "AND pm.item_id = j.track_id AND pm.provider_domain = :provider_domain "
+                "AND pm.available = 1 "
+                f"WHERE NOT EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} x "
+                "WHERE x.media_type = :media_type AND x.item_id = i.item_id) "
+                f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_LIBRARY_RETENTION} r "
+                "WHERE r.media_type = :media_type AND r.item_id = i.item_id) "
+                "GROUP BY i.item_id ORDER BY i.item_id",
+                {"provider_domain": provider.domain, "media_type": media_type.value},
+                limit=_KEPT_TRACK_PARTS_PER_LOAD,
+            )
+            for row in rows:
+                if not provider.available or provider.unloading:
+                    return
+                track_id = row["track_item_id"]
+                if track_id not in tracks_memo:
+                    try:
+                        tracks_memo[track_id] = await provider.get_track(track_id)
+                    except MediaNotFoundError:
+                        tracks_memo[track_id] = None
+                    except PROVIDER_FETCH_ERRORS as err:
+                        self.logger.debug(
+                            "Linking albums and artists of kept tracks paused: %s",
+                            type(err).__name__,
+                        )
+                        return
+                if (prov_track := tracks_memo[track_id]) is None:
+                    continue
+                parts = [prov_track.album] if media_type == MediaType.ALBUM else prov_track.artists
+                part = next(
+                    (
+                        part
+                        for part in parts
+                        if part is not None and compare_strings(part.name, row["name"])
+                    ),
+                    None,
+                )
+                if part is None:
+                    continue
+                link = ProviderMapping(
+                    item_id=part.item_id,
+                    provider_domain=provider.domain,
+                    provider_instance=provider.instance_id,
+                    available=True,
+                    in_library=False,
+                )
+                controller = self.mass.music.get_controller(media_type)
+                if await controller.add_unclaimed_provider_mappings(
+                    row["item_id"], [link], include_siblings=False
+                ):
+                    self.logger.debug(
+                        "Linked %s %s of a kept track to %s",
+                        media_type.value,
+                        row["item_id"],
+                        provider.instance_id,
+                    )
+
     async def restore_lost_mappings(self, provider: MusicProvider) -> None:
         """
         Link kept tracks again to the track they had on this provider's music service.
@@ -1382,6 +1472,18 @@ class TracksController(MediaControllerBase[Track]):
                     # A provider failure is not evidence that the track is gone.
                     self.logger.debug("Restoring lost track links paused: %s", type(err).__name__)
                     return
+                except Exception as err:
+                    # an answer this code can not handle is logged and counted as a miss, so
+                    # this track does not stop the others at every load of the service
+                    self.logger.warning(
+                        "Could not link kept track %s again: %s",
+                        row["item_id"],
+                        err,
+                        exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
+                    )
+                    await self._count_lost_lookup_miss(
+                        row["item_id"], provider.domain, row["provider_item_id"]
+                    )
 
     async def _match_provider_by_isrc(
         self,

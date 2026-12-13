@@ -1821,6 +1821,18 @@ class ArtistsController(MediaControllerBase[Artist]):
                     # a provider failure is not evidence that the artist is gone
                     self.logger.debug("Restoring lost artist links paused: %s", type(err).__name__)
                     return
+                except Exception as err:
+                    # an answer this code can not handle is logged and counted as a miss, so
+                    # this artist does not stop the others at every load of the service
+                    self.logger.warning(
+                        "Could not link kept artist %s again: %s",
+                        row["item_id"],
+                        err,
+                        exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
+                    )
+                    await self._count_lost_lookup_miss(
+                        row["item_id"], provider.domain, row["provider_item_id"]
+                    )
 
     async def get_merged_library_item(self, artist: Artist) -> Artist:
         """

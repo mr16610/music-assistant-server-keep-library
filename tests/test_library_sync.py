@@ -813,8 +813,8 @@ async def test_apply_filters_in_library_only_with_provider_filter() -> None:
         "EXISTS(SELECT 1 FROM provider_mappings "
         "WHERE provider_mappings.item_id = albums.item_id "
         "AND provider_mappings.media_type = :provider_media_type "
-        "AND provider_mappings.in_library = 1 "
-        "AND (provider_mappings.provider_instance = :provider_filter_0))"
+        "AND (provider_mappings.provider_instance = :provider_filter_0) "
+        "AND provider_mappings.in_library = 1)"
     )
 
 
@@ -1418,6 +1418,8 @@ def _create_event_capture_controller(
     mass.music.database.deferred_commit = _noop_deferred_commit
     ctrl = Mock(spec=MediaControllerBase)
     ctrl.mass = mass
+    # a mock album is not saved in a source, so adding it retains nothing
+    ctrl.media_type = MediaType.ALBUM
     ctrl._db_add_lock = asyncio.Lock()
     ctrl._get_library_item_by_match = AsyncMock(return_value=None)
     ctrl._add_library_item = AsyncMock(return_value=1)

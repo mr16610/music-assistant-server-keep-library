@@ -410,6 +410,18 @@ class TasksController(CoreController):
         """
         self._unregister_task(task_id, clear_persisted_state)
 
+    def forget_scheduled_task_state(self, task_id: str) -> None:
+        """
+        Forget the persisted state of a scheduled task that is gone for good.
+
+        Unregistering a task with its state kept, as pausing a provider's sync does, leaves
+        that state for the task's next registration. A task that is never registered again,
+        such as the sync of a removed provider, has its state removed here.
+
+        :param task_id: The id of the scheduled task.
+        """
+        self._clear_scheduled_task_state(task_id)
+
     async def unregister_scheduled_task_and_wait(
         self,
         task_id: str,
@@ -562,12 +574,8 @@ class TasksController(CoreController):
 
         Returns the cancelled asyncio task if one was still running, so callers can wait
         for it to unwind. Final bookkeeping for such a task happens in _finalize_task_run.
-        The persisted state of a task that is no longer registered is cleared too, as a task
-        unregistered earlier with its state kept leaves that state behind otherwise.
         """
         if not (managed := self._tasks.get(task_id)):
-            if clear_persisted_state:
-                self._clear_scheduled_task_state(task_id)
             return None
         managed.removed = True
         managed.clear_persisted_state_on_remove = clear_persisted_state

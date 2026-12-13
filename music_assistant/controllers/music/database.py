@@ -238,6 +238,7 @@ class MusicDatabaseSetupMixin:
         for media_type, parent_table in (
             ("album", DB_TABLE_ALBUMS),
             ("track", DB_TABLE_TRACKS),
+            ("artist", DB_TABLE_ARTISTS),
             ("playlist", DB_TABLE_PLAYLISTS),
         ):
             await self.database.delete_where_query(

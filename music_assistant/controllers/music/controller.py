@@ -99,6 +99,7 @@ from music_assistant.controllers.music.constants import (
     CONF_TRACK_RECONCILIATION_CURSOR,
     CONF_TRACK_RECONCILIATION_RESCAN_DUE,
     DATABASE_CLEANUP_TASK_ID,
+    DB_FREE_SPACE_MARGIN,
     DB_SCHEMA_VERSION,
     INITIAL_SYNC_DELAY,
     LIVE_SOURCES_BROWSE_SCHEME,
@@ -202,7 +203,7 @@ from music_assistant.helpers.throttle_retry import (
     request_priority,
 )
 from music_assistant.helpers.uri import parse_uri
-from music_assistant.helpers.util import parse_title_and_version
+from music_assistant.helpers.util import get_free_space, parse_title_and_version
 from music_assistant.models.core_controller import CoreController
 from music_assistant.models.media_capabilities import AudioSourceMixin, MediaCatalogMixin
 from music_assistant.models.music_provider import (
@@ -471,6 +472,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # the music sources removed while this server runs: a background job that loaded an
         # item before the removal must not link the item to one of them again
         self._removed_provider_instances: set[str] = set()
+        # the music sources being prepared for removal: their syncs do not start again until
+        # the removal is done, or has failed
+        self._removing_provider_instances: set[str] = set()
         # a sync ran that MUSIC_SYNC_COMPLETED has not announced yet
         self._sync_completion_pending = False
         self.manifest.name = "Music controller"
@@ -586,8 +590,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """Handle logic when a provider is loaded."""
         # a source added again (a single-account one keeps its id) links its items again
         self._removed_provider_instances.discard(provider.instance_id)
+        self._removing_provider_instances.discard(provider.instance_id)
         await self.schedule_provider_sync(provider.instance_id)
-        if provider.is_streaming_provider and MediaType.ALBUM in provider.supported_media_types:
+        # a service without albums (such as SoundCloud) can still have kept tracks and artists
+        if provider.is_streaming_provider and {
+            MediaType.ALBUM,
+            MediaType.TRACK,
+            MediaType.ARTIST,
+        } & set(provider.supported_media_types):
             self.mass.create_task(
                 self._restore_album_matches(provider),
                 task_id=f"restore_album_matches_{provider.instance_id}",
@@ -728,22 +738,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             result[media_type.value] = {"removed": removed, "kept": kept}
         return result
 
-    async def _wait_for_music_provider(self, provider_instance_id: str) -> MusicProvider:
-        """
-        Return a loaded music provider, waiting while it reloads.
-
-        Saving a provider's config reloads it shortly after, so a call that follows the save
-        can find it briefly unloaded.
-        """
-        deadline = time.monotonic() + PROVIDER_RELOAD_WAIT
-        while True:
-            provider = self.mass.get_provider(provider_instance_id, return_unavailable=True)
-            if isinstance(provider, MusicProvider):
-                return provider
-            if time.monotonic() >= deadline:
-                raise ProviderUnavailableError(f"Provider {provider_instance_id} is not loaded")
-            await asyncio.sleep(0.5)
-
     @api_command("music/sync", required_scope=Scope.LIBRARY_MANAGE)
     async def start_sync(
         self,
@@ -773,6 +767,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         for media_type in media_types:
             for provider in syncable:
                 if provider.instance_id not in providers:
+                    continue
+                if provider.instance_id in self._removing_provider_instances:
+                    # a sync of a source being removed could add back what the removal deletes
                     continue
                 if not self.library_supported(provider, media_type):
                     continue
@@ -2824,16 +2821,20 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param provider_instance: The music source that is removed.
         :param keep: Keep the source's saved music and playlists in the library.
         """
+        # a sync button, a file watcher or a server push can not start one again meanwhile
+        self._removing_provider_instances.add(provider_instance)
         await self.unschedule_provider_sync(provider_instance, clear_persisted_state=False)
         try:
             await self._prepare_provider_library_removal(provider_instance, keep)
         except Exception:
+            self._removing_provider_instances.discard(provider_instance)
             await self.schedule_provider_sync(provider_instance)
             raise
 
     async def cleanup_provider(self, provider_instance: str) -> None:
         """Cleanup provider records from the database."""
         self._removed_provider_instances.add(provider_instance)
+        self._removing_provider_instances.discard(provider_instance)
         deleted_providers = self.mass.config.get_raw_core_config_value(
             self.domain, CONF_DELETED_PROVIDERS, []
         )
@@ -2872,7 +2873,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 f"INSERT OR IGNORE INTO {DB_TABLE_LIBRARY_RETENTION} (media_type, item_id, source) "
                 f"SELECT DISTINCT 'album', item_id, 'favorite' "
                 f"FROM {DB_TABLE_FAVORITES} "
-                "WHERE media_type = 'album' AND favorite = 1",
+                "WHERE media_type = 'album' AND favorite = 1 "
+                f"AND item_id IN (SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+                "WHERE media_type = 'album' AND provider_instance = :provider_instance)",
+                {"provider_instance": provider_instance},
             )
             await self._remember_lost_links(provider_instance)
             await self.database.commit()
@@ -3012,7 +3016,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await self.mass.webserver.auth.cleanup_user_shortcuts(_rewrite)
 
     async def schedule_provider_sync(self, provider_instance_id: str) -> None:
-        """Schedule Library sync for given provider."""
+        """Schedule Library sync for given provider, unless it is being removed."""
+        if provider_instance_id in self._removing_provider_instances:
+            return
         if not (
             provider := self.mass.get_provider(provider_instance_id, provider_type=MusicProvider)
         ):
@@ -3045,6 +3051,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 for media_type in MediaType
             )
         )
+        if clear_persisted_state:
+            # a sync unregistered earlier with its state kept, as a removal does while it
+            # prepares, is no longer registered: its state is forgotten here
+            for media_type in MediaType:
+                self.mass.tasks.forget_scheduled_task_state(
+                    self._get_sync_task_id(provider_instance_id, media_type)
+                )
 
     def get_provider_sync_schedule(
         self, provider_instance_id: str, media_type: MediaType
@@ -4986,11 +4999,19 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         )
         for row in rows:
             instance = row["provider_instance"]
-            if instance in pending or self.mass.config.get(f"{CONF_PROVIDERS}/{instance}"):
+            if (
+                instance in pending
+                or instance in self._removing_provider_instances
+                or self.mass.config.get(f"{CONF_PROVIDERS}/{instance}")
+            ):
+                # its own removal, which is still running, handles its links
                 continue
             self.logger.info("Removing the links of deleted music source %s", instance)
-            await self._remember_lost_links(instance)
-            await self.database.commit()
+            if not self.mass.config.get_raw_core_config_value(
+                self.domain, f"discard_library_{instance}", False
+            ):
+                await self._remember_lost_links(instance)
+                await self.database.commit()
             self._removed_provider_instances.add(instance)
             await self._remove_provider_mappings_from_library(instance)
 
@@ -5003,15 +5024,56 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
 
         :param provider: The music provider that has just loaded.
         """
-        await self._repair_removed_source_links(provider.domain)
+        await self._run_restore_step(
+            provider,
+            "links of deleted accounts",
+            self._repair_removed_source_links(provider.domain),
+        )
+        # counted after the repair, which can store more ids
         waiting = await self._lost_item_ids(provider.domain, LOST_LOOKUP_ATTEMPTS)
-        await self.albums.restore_lost_mappings(provider)
+        await self._run_restore_step(
+            provider, "albums", self.albums.restore_lost_mappings(provider)
+        )
         if provider.domain == "tidal":
-            await self.albums.restore_tidal_matches(provider)
-        await self.tracks.restore_lost_mappings(provider)
-        await self.artists.restore_lost_mappings(provider)
+            await self._run_restore_step(
+                provider, "Tidal releases", self.albums.restore_tidal_matches(provider)
+            )
+        await self._run_restore_step(
+            provider, "tracks", self.tracks.restore_lost_mappings(provider)
+        )
+        await self._run_restore_step(
+            provider,
+            "albums and artists of kept tracks",
+            self.tracks.link_parts_of_kept_tracks(provider),
+        )
+        await self._run_restore_step(
+            provider, "artists", self.artists.restore_lost_mappings(provider)
+        )
         if any(waiting.values()) and provider.available and not provider.unloading:
             await self._report_restored_links(provider, waiting)
+
+    async def _run_restore_step(
+        self, provider: MusicProvider, label: str, step: Awaitable[None]
+    ) -> None:
+        """
+        Run one step of linking kept music again, logging a failure instead of raising it.
+
+        One step failing does not keep the others, or the summary, from running.
+
+        :param provider: The music provider that has just loaded.
+        :param label: What the step links again, for the log.
+        :param step: The step to run.
+        """
+        try:
+            await step
+        except Exception as err:
+            self.logger.warning(
+                "Linking kept %s again to %s failed: %s",
+                label,
+                provider.name,
+                err,
+                exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
+            )
 
     async def _lost_item_ids(
         self, provider_domain: str, attempts: int | None = None
@@ -5058,12 +5120,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             )
             linked = {row["item_id"] for row in linked_rows}
             relinked = len((looked_up - remaining[media_type]) & linked)
-            not_found = len(looked_up & remaining[media_type])
-            lines.append(f"- {label.capitalize()}: {relinked} linked again, {not_found} not found")
+            # what was not found, could not be looked up now, or is held by another library item
+            not_linked = len(looked_up) - relinked
+            lines.append(
+                f"- {label.capitalize()}: {relinked} linked again, {not_linked} not linked"
+            )
         summary = (
             f"Kept music linked again to {provider.name}:\n\n" + "\n".join(lines) + "\n\n"
-            "What was not found stays in the library and can be matched by hand. "
-            "It is looked up again the next time the service loads."
+            "What was not linked stays in the library and can be matched by hand. "
+            "What was not found is looked up again the next times the service loads."
         )
         self.logger.info("%s", summary.replace("\n\n", " ").replace("\n", " "))
 
@@ -5126,7 +5191,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             else:
                 continue
             if _is_gone(instance):
-                self.mass.tasks.unregister_scheduled_task(task_id, clear_persisted_state=True)
+                self.mass.tasks.forget_scheduled_task_state(task_id)
 
     async def _remember_lost_links(self, provider_instance: str) -> None:
         """
@@ -5140,8 +5205,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
 
         :param provider_instance: The instance id of the source being removed.
         """
+        # an id stored at an earlier removal is looked up afresh: the account it was not found
+        # on is not the one that is coming back
         await self.database.execute(
-            f"INSERT OR IGNORE INTO {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
+            f"INSERT INTO {DB_TABLE_LOST_PROVIDER_MAPPINGS} "
             "(media_type, item_id, provider_domain, provider_item_id) "
             "SELECT DISTINCT p.media_type, p.item_id, p.provider_domain, p.provider_item_id "
             f"FROM {DB_TABLE_PROVIDER_MAPPINGS} p "
@@ -5152,7 +5219,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             "OR (p.media_type = 'playlist' AND EXISTS "
             f"(SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} b "
             "WHERE b.media_type = 'playlist' AND b.item_id = p.item_id "
-            "AND b.provider_domain = 'builtin')))",
+            "AND b.provider_domain = 'builtin'))) "
+            "ON CONFLICT(media_type, item_id, provider_domain, provider_item_id) "
+            "DO UPDATE SET lookups_not_found = 0",
             {"provider_instance": provider_instance},
         )
 
@@ -5189,6 +5258,19 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         for name in await asyncio.to_thread(os.listdir, folder):
             if name.startswith("library-") and name.endswith(".db.part"):
                 await asyncio.to_thread(Path(folder, name).unlink, missing_ok=True)
+        # a copy is at most as large as the database; one that does not fit is not started,
+        # so a small disk is not filled up
+        size = await self.database.get_rows_from_query(
+            "SELECT page_count * page_size AS size FROM pragma_page_count(), pragma_page_size()",
+            limit=1,
+        )
+        needed_gb = (int(size[0]["size"] or 0) + DB_FREE_SPACE_MARGIN) / (1 << 30)
+        if (free_gb := await get_free_space(folder)) < needed_gb:
+            msg = (
+                f"Not enough disk space for a library backup ({needed_gb:.1f} GB needed, "
+                f"{free_gb:.1f} GB free)"
+            )
+            raise MusicAssistantError(msg)
         for attempt in range(1, _BACKUP_ATTEMPTS + 1):
             # VACUUM can not run inside a transaction; commit what the shared connection holds
             await self.database.commit()
@@ -5250,3 +5332,19 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             self.mass.config.set_raw_core_config_value(
                 self.domain, f"discard_library_{provider_instance}", True
             )
+
+    async def _wait_for_music_provider(self, provider_instance_id: str) -> MusicProvider:
+        """
+        Return a loaded music provider, waiting while it reloads.
+
+        Saving a provider's config reloads it shortly after, so a call that follows the save
+        can find it briefly unloaded.
+        """
+        deadline = time.monotonic() + PROVIDER_RELOAD_WAIT
+        while True:
+            provider = self.mass.get_provider(provider_instance_id, return_unavailable=True)
+            if isinstance(provider, MusicProvider):
+                return provider
+            if time.monotonic() >= deadline:
+                raise ProviderUnavailableError(f"Provider {provider_instance_id} is not loaded")
+            await asyncio.sleep(0.5)
