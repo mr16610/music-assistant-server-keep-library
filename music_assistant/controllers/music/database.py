@@ -50,7 +50,10 @@ from music_assistant.constants import (
     MEDIA_ITEM_DB_TABLES,
     VACUUM_MIN_RECLAIM_RATIO,
 )
-from music_assistant.controllers.music.constants import DB_SCHEMA_VERSION
+from music_assistant.controllers.music.constants import (
+    DB_SCHEMA_VERSION,
+    TRACK_ON_ANOTHER_LINKED_ALBUM_SQL,
+)
 from music_assistant.controllers.music.media.genres import GenreController
 from music_assistant.controllers.music.migrations import (
     migrate_database,
@@ -171,9 +174,11 @@ class MusicDatabaseSetupMixin:
                     f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = ta.track_id)"
                 )
             elif ctrl.media_type.value == "album":
+                # not for a track that is also on another album with a mapping or kept
                 retained_guard += (
                     f" AND item_id not in (SELECT at.album_id FROM {DB_TABLE_ALBUM_TRACKS} at "
-                    f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = at.track_id)"
+                    f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = at.track_id "
+                    f"WHERE NOT {TRACK_ON_ANOTHER_LINKED_ALBUM_SQL})"
                 )
             elif ctrl.media_type.value == "track":
                 retained_guard += (

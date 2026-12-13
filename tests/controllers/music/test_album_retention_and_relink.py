@@ -379,6 +379,112 @@ async def test_database_cleanup_removes_albums_and_artists_once_their_tracks_are
             await controller.get_library_item(item_id)
 
 
+async def _add_track_on_two_albums(
+    mass: MusicAssistant, item_id: str, first: Album, second: Album
+) -> tuple[Track, int, int]:
+    """
+    Add a track saved on Apple Music and Spotify whose album is also stored as a second album.
+
+    :param item_id: The provider item id of the track.
+    :param first: The album the track is added with.
+    :param second: Another copy of the album, stored the way a service's album that does not
+        match the library's album is.
+    :return: The library track and the library ids of both albums.
+    """
+    track = await mass.music.tracks.add_item_to_library(
+        _make_track(
+            item_id,
+            f"Song {item_id}",
+            first,
+            [artist for artist in first.artists if isinstance(artist, Artist)],
+            [(APPLE_INSTANCE, "apple_music", True), (SPOTIFY_INSTANCE, "spotify", True)],
+        )
+    )
+    await mass.music.tracks._set_track_album(
+        db_id=int(track.item_id), album=second, disc_number=1, track_number=1
+    )
+    ids = []
+    for album in (first, second):
+        library_album = await mass.music.albums.get_library_item_by_prov_id(
+            album.item_id, album.provider
+        )
+        assert library_album is not None
+        ids.append(int(library_album.item_id))
+    assert ids[0] != ids[1]
+    return track, ids[0], ids[1]
+
+
+async def _album_ids_of_track(mass: MusicAssistant, track: Track) -> set[int]:
+    """Return the library ids of the albums a library track is on."""
+    rows = await mass.music.database.get_rows_from_query(
+        f"SELECT album_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE track_id = :track_id",
+        {"track_id": int(track.item_id)},
+    )
+    return {int(row["album_id"]) for row in rows}
+
+
+@pytest.mark.parametrize("keep", [True, False])
+async def test_removing_a_source_drops_an_album_copy_a_track_that_stays_does_not_need(
+    mass: MusicAssistant, keep: bool
+) -> None:
+    """The source's copy of an album goes when the track that stays is on another album."""
+    linked = _make_album(
+        "linked", APPLE_INSTANCE, "apple_music", "Apple album", "Band", in_library=False
+    )
+    copy = _make_album(
+        "copy", SPOTIFY_INSTANCE, "spotify", "Spotify album", "Band", in_library=False
+    )
+    track, linked_id, copy_id = await _add_track_on_two_albums(mass, "song", linked, copy)
+
+    await _remove_source(mass, SPOTIFY_INSTANCE, "spotify", keep)
+
+    with pytest.raises(MediaNotFoundError):
+        await mass.music.albums.get_library_item(copy_id)
+    assert await _album_ids_of_track(mass, track) == {linked_id}
+    library_track = await mass.music.tracks.get_library_item(track.item_id)
+    assert library_track.album is not None
+    assert library_track.album.name == "Apple album"
+    assert await _dangling_relations(mass) == 0
+
+
+async def test_database_cleanup_drops_album_copies_without_mappings_only_when_not_needed(
+    mass: MusicAssistant,
+) -> None:
+    """An album without mappings goes unless one of its tracks has no other album to show."""
+    linked = _make_album(
+        "linked", APPLE_INSTANCE, "apple_music", "Apple album", "Band", in_library=False
+    )
+    copy = _make_album(
+        "copy", SPOTIFY_INSTANCE, "spotify", "Spotify album", "Band", in_library=False
+    )
+    track, linked_id, copy_id = await _add_track_on_two_albums(mass, "song", linked, copy)
+    first_lost = _make_album(
+        "first-lost", SPOTIFY_INSTANCE, "spotify", "First lost", "Band", in_library=False
+    )
+    second_lost = _make_album(
+        "second-lost", SPOTIFY_INSTANCE, "spotify", "Second lost", "Band", in_library=False
+    )
+    other_track, first_lost_id, second_lost_id = await _add_track_on_two_albums(
+        mass, "other", first_lost, second_lost
+    )
+    # the albums as a removal before this rule left them: in the database without mappings
+    for album_id in (copy_id, first_lost_id, second_lost_id):
+        await mass.music.database.delete(
+            DB_TABLE_PROVIDER_MAPPINGS, {"media_type": "album", "item_id": album_id}
+        )
+
+    await mass.music._cleanup_database()
+
+    with pytest.raises(MediaNotFoundError):
+        await mass.music.albums.get_library_item(copy_id)
+    assert await _album_ids_of_track(mass, track) == {linked_id}
+    # a track with no album that has a mapping keeps both, so it keeps an album name
+    assert await _album_ids_of_track(mass, other_track) == {first_lost_id, second_lost_id}
+    for album_id in (first_lost_id, second_lost_id):
+        await mass.music.albums.get_library_item(album_id)
+    assert await _dangling_relations(mass) == 0
+
+
 @pytest.mark.parametrize("mode", ["keep", "empty", "unreadable", "discard"])
 async def test_keep_source_library_converts_playlist_before_disconnect(
     mass: MusicAssistant, mode: str

@@ -90,6 +90,7 @@ from music_assistant.controllers.music.constants import (
     LOST_LOOKUP_ATTEMPTS,
     RANDOM_SORT_FIELDS,
     RESUME_POSITION_TOLERANCE_SECONDS,
+    TRACK_ON_ANOTHER_LINKED_ALBUM_SQL,
 )
 from music_assistant.controllers.music.helpers import (
     ResumePoint,
@@ -4803,7 +4804,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
         An album or artist that loses its last mapping while a source is removed stays as long
         as a track or album that stays points to it, so that item keeps its album and artist
-        names. Staying does not put it in the library.
+        names. An album is not needed by a track that is also on another album that has a
+        mapping or is kept, as that album holds the track's album name. Staying does not put
+        it in the library.
 
         :param db_id: The library (database) id of the item.
         """
@@ -4814,7 +4817,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             query = (
                 f"SELECT 1 FROM {DB_TABLE_ALBUM_TRACKS} at "
                 f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = at.track_id "
-                "WHERE at.album_id = :item_id"
+                f"WHERE at.album_id = :item_id AND NOT {TRACK_ON_ANOTHER_LINKED_ALBUM_SQL}"
             )
         elif self.media_type == MediaType.ARTIST:
             query = (

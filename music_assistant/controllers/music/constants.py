@@ -6,6 +6,12 @@ from typing import Final
 
 from music_assistant_models.enums import MediaType, SortDirection, SortField
 
+from music_assistant.constants import (
+    DB_TABLE_ALBUM_TRACKS,
+    DB_TABLE_LIBRARY_RETENTION,
+    DB_TABLE_PROVIDER_MAPPINGS,
+)
+
 CONF_RESET_DB = "reset_db"
 DEFAULT_SYNC_INTERVAL = 12 * 60  # default sync interval in minutes
 # the playlog stores whole seconds, so closer resume positions count as unchanged
@@ -203,3 +209,14 @@ COLLECTION_COVER_COUNT: Final[int] = 3
 # loads of a music service that find no playable copy of a kept item's stored id, after
 # which that id is no longer looked up
 LOST_LOOKUP_ATTEMPTS: Final[int] = 10
+# true for a row of the album_tracks table aliased ``at`` whose track is also on another album
+# that has a mapping or is kept: that album holds the track's album name, so the track does
+# not need the album of the row
+TRACK_ON_ANOTHER_LINKED_ALBUM_SQL: Final[str] = (
+    f"EXISTS (SELECT 1 FROM {DB_TABLE_ALBUM_TRACKS} o "
+    "WHERE o.track_id = at.track_id AND o.album_id <> at.album_id "
+    f"AND (EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} m "
+    "WHERE m.media_type = 'album' AND m.item_id = o.album_id) "
+    f"OR EXISTS (SELECT 1 FROM {DB_TABLE_LIBRARY_RETENTION} r "
+    "WHERE r.media_type = 'album' AND r.item_id = o.album_id)))"
+)
