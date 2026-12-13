@@ -1,3 +1,25 @@
+# Music Assistant: Keep-Library fork
+
+> **An unofficial fork** of the [Music Assistant server](https://github.com/music-assistant/server), based on **2.11.0rc3**. It is not affiliated with or supported by the Music Assistant project, so please don't report problems with this fork in their issue tracker: use this repo's Issues instead. The fork's screens are in the companion repo [music-assistant-frontend-keep-library](https://github.com/mr16610/music-assistant-frontend-keep-library), based on web interface 2.17.392.
+
+**Your music library belongs to you, not to your streaming subscription.** In stock Music Assistant, removing or reconnecting a streaming service removes the albums, songs and playlists that only came from it. This fork lets your library keep them:
+
+- **Keep library when you remove a service.** Saved albums, liked songs and artists stay, greyed out while nothing can play them. Saved playlists become your own Music Assistant playlists.
+- **Your music links up again when the service returns**, with any account of that service, and a summary shows what was linked.
+- **Safe album matching.** A greyed-out album can be matched to a release on any connected service, checked against its artist, edition and track list. You confirm, reject or undo each match, and albums are never merged behind your back.
+- **A clean removal when you want one**, behind a second confirmation, removing only music that no other service provides.
+- **Clean up after turning off a sync option**: remove what that sync imported, or keep it.
+- **A preferred music service** that plays whenever it has the music.
+- **A copy of the library database every night**, keeping the last 14.
+
+The fork never downloads audio, and it never changes your streaming accounts unless you ask it to. It's tested with more than 200 automated tests and with real Spotify, Tidal and Apple Music accounts.
+
+**Trying it.** There's no ready-made image or Home Assistant app. Run the server from source (see [Running from source](#running-from-source-development) below). Then build the web interface in its repo with `pnpm install && pnpm build`, and install it with `pip install .` into the server's virtual environment, in place of the stock `music-assistant-frontend` package. As with any build that isn't official, the streaming service credentials bundled with official builds aren't included (see [Supported installation methods](#supported-installation-methods)).
+
+**Before you switch,** back up your library database: the fork upgrades it (schema 76 to 77). Once your library depends on the fork, stay on it. Stock's nightly cleanup deletes music that no service can play, so going back would remove your greyed-out albums.
+
+---
+
 Music Assistant
 ==================================
 
